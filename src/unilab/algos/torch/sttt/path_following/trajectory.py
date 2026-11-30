@@ -133,6 +133,25 @@ class ReferenceTrajectory:
             speed = torch.minimum(speed, cap)
         return point, tangent, speed
 
+    def local_segment(self, progress: torch.Tensor, steps: int, ctrl_dt: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reference poses and nominal velocities ahead of one measured arc position per robot."""
+        if progress.shape != self.arc.shape[:1] or steps < 1 or ctrl_dt <= 0:
+            raise ValueError("reference segment requires progress [batch] and positive horizon/period")
+        offsets = torch.arange(steps + 1, device=self.xy.device, dtype=self.xy.dtype) * (ctrl_dt * self.config.speed_m_s)
+        point, tangent, _ = self.sample(progress[:, None] + offsets)
+        heading = torch.atan2(tangent[..., 1], tangent[..., 0])
+        pose = torch.cat((point, heading.unsqueeze(-1)), -1)
+        change = point[:, 1:] - point[:, :-1]
+        c, s = heading[:, :-1].cos(), heading[:, :-1].sin()
+        velocity = torch.stack((c * change[..., 0] + s * change[..., 1],
+                                -s * change[..., 0] + c * change[..., 1],
+                                wrap_to_pi(heading[:, 1:] - heading[:, :-1])), -1) / ctrl_dt
+        if self.command_bounds is not None:
+            bounds = velocity.new_tensor(self.command_bounds)
+            if bool(((velocity < bounds[:, 0] - 1e-5) | (velocity > bounds[:, 1] + 1e-5)).any()):
+                raise ValueError("reference exceeds the source command range; choose a feasible trajectory")
+        return pose, velocity
+
     def project(self, pose: torch.Tensor, previous_progress: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if pose.shape != (self.xy.shape[0], 3) or previous_progress.shape != (self.xy.shape[0],):
             raise ValueError("projection requires pose [batch,3] and prior progress [batch]")

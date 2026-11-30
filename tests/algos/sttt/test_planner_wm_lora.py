@@ -20,7 +20,7 @@ from unilab.algos.torch.distill.fada.runtime_policy import FADAFutureQuery, invo
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.planner_lora import adapter_parameters, adapter_state
 from unilab.algos.torch.sttt.path_following.planner_losses import (
-    planner_parameter_change, planner_trajectory_loss, predicted_poses, timed_reference,
+    planner_parameter_change, planner_trajectory_loss, predicted_poses,
 )
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.world_model.checkpoint import LoadedWorldModel, save_world_model
@@ -72,7 +72,7 @@ def test_zero_delta_retains_tracker_execution_and_bptt_reaches_only_planner(tmp_
     geometry = ReferenceTrajectory.generate(TrajectoryConfig(), dtype=query.command.dtype)
     state = PathState(geometry, torch.zeros(1, 3), torch.zeros(1))
     start = rollout.encode_start(query, errors=torch.zeros(1, 2), previous_residual=torch.zeros(1, 29), path_state=state)
-    target, commands = timed_reference(geometry, 0., 4, .02)
+    target, commands = geometry.local_segment(state.progress, 4, .02)
     prediction = rollout.run(start, None, window_steps=2, horizon_windows=2,
                              update_reference_commands=False, velocity_commands=commands)
     torch.testing.assert_close(prediction.source_actions[:, 0], source, atol=1e-6, rtol=1e-6)
@@ -89,24 +89,26 @@ def test_zero_delta_retains_tracker_execution_and_bptt_reaches_only_planner(tmp_
         torch.testing.assert_close(updater.policy.get_submodule("idm").state_dict()[name], value, atol=0, rtol=0)
 
 
-def test_task_time_penalizes_standing_and_pose_composition_preserves_heading():
+def test_local_reference_penalizes_standing_lateral_error_and_wrong_heading():
     geometry = ReferenceTrajectory.generate(TrajectoryConfig(speed_m_s=.4), dtype=torch.float64)
-    target, commands = timed_reference(geometry, 1., 10, .02)
-    torch.testing.assert_close(target[0, [0, -1], 0], torch.tensor([.4, .48], dtype=torch.float64))
-    torch.testing.assert_close(commands[..., 0], torch.full((1, 10), .4, dtype=torch.float64))
-    origin = torch.tensor([[.4, 0., 0.]], dtype=torch.float64)
-    standing = torch.zeros(1, 10, 3, dtype=torch.float64, requires_grad=True)
+    origin = torch.tensor([[8., 0., 0.]], dtype=torch.float64)
+    target, commands = geometry.local_segment(origin[:, 0], 20, .02)
+    torch.testing.assert_close(target[0, [0, -1], 0], origin.new_tensor([8., 8.16]))
+    torch.testing.assert_close(commands[..., 0], torch.full_like(commands[..., 0], .4))
+    standing = torch.zeros_like(commands, requires_grad=True)
     walking = standing.detach().clone()
     walking[..., 0] = .008
-    def cost(motion):
-        return planner_trajectory_loss(origin, motion, target, position_tolerance_m=.3, heading_tolerance_rad=.3)
+    def cost(motion, start=origin):
+        return planner_trajectory_loss(start, motion, target, position_tolerance_m=.3, heading_tolerance_rad=.3)
     assert float(cost(walking)) < 1e-20
+    assert cost(walking, origin + origin.new_tensor([0., .3, 0.])) > 0
+    assert cost(walking, origin + origin.new_tensor([0., 0., .3])) > 0
     loss = cost(standing)
     assert float(loss.detach()) > 0
     assert float(torch.autograd.grad(loss, standing)[0][..., 0].sum()) < 0
     rotated = replace(geometry.config, initial_heading_rad=1.0)
     reference = ReferenceTrajectory.generate(rotated, dtype=torch.float64)
-    poses, _ = timed_reference(reference, 0., 10, .02)
+    poses, _ = reference.local_segment(reference.arc[:, 0], 20, .02)
     heading = poses[:, 0, 2]
     aligned = torch.stack((torch.zeros_like(heading), torch.zeros_like(heading), heading), -1)
     assert float(planner_trajectory_loss(aligned, walking, poses, position_tolerance_m=.3, heading_tolerance_rad=.3)) < 1e-20
@@ -135,16 +137,50 @@ def test_matched_diagnostic_draws_preserve_learner_random_stream():
     torch.testing.assert_close(torch.get_rng_state(), current, atol=0, rtol=0)
 
 
-def configure_session(case, checkpoint):
+def configure_session(case, checkpoint, **online):
     node = OmegaConf.load(ROOT / "conf/distill/path_following/planner_wm_lora.yaml")
     node.save_checkpoint_path = str(checkpoint.with_suffix(".online.pt"))
     node.checkpoint_path = str(checkpoint)
     node.pose.odometry_source = "simulation"
     node.update_interval_steps = 2
-    node.learning = {"online": {"lora_rank": 2, "calibration_windows": 1, "replay_sequence_windows": 1}}
+    node.learning = {"online": {"lora_rank": 2, "calibration_windows": 1, "replay_sequence_windows": 1, **online}}
     case.cfg.path_following = node
     case.cfg.online_adaptation.enabled = False
     return create_session(case)
+
+
+def test_measured_progress_not_clock_controls_turns_and_planner_targets(tmp_path, monkeypatch):
+    case, _, contract, model, _ = parts(tmp_path / "inputs")
+    wm = save_world_model(tmp_path / "wm.pt", model, contract, training_state={})
+    session = configure_session(case, wm, adapt_world_model=False,
+                                trajectory={"kind": "circle", "samples": 4, "length_m": .03, "radius_m": .05})
+    controller = session.controller
+    position = session.env.get_base_pos().copy()
+    monkeypatch.setattr(session.env, "get_base_pos", lambda: position.copy())
+    try:
+        targets = []
+        for _ in range(2):
+            for _ in range(2):
+                session.step_once()
+                assert controller._command == pytest.approx([.4, 0., 0.], abs=1e-5)
+            controller._finish_learning(wait=True)
+            snapshot = torch.load(controller.last_update.diagnostics["snapshot_path"], weights_only=True)
+            targets.append(snapshot["reference_poses"])
+            torch.testing.assert_close(snapshot["velocity_commands"][0, 0], torch.tensor([.4, 0., 0.]))
+        torch.testing.assert_close(targets[0], targets[1], rtol=0, atol=0)
+        assert targets[0][0, 0, 0] == 0 and targets[0][0, -1, 2] > 0
+
+        # Only a new measurement advances the live command to the bend, then to the endpoint.
+        position[0, 0] = .006
+        session.step_once()
+        session.step_once()
+        assert controller._command[2] > 0
+        position[0, :2] = controller.reference_geometry.xy[0, -1].numpy()
+        session.step_once()
+        session.step_once()
+        assert controller._command == pytest.approx([0., 0., 0.], abs=1e-5)
+    finally:
+        session.close()
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -200,6 +236,7 @@ def test_session_reencodes_after_wm_update_and_publishes_only_completed_pairs(tm
         first_diagnostics = controller.last_update.diagnostics
         json.dumps(first_diagnostics, allow_nan=False)
         snapshot = torch.load(first_diagnostics["snapshot_path"], map_location="cpu", weights_only=True)
+        torch.testing.assert_close(snapshot["reference_poses"][:, 0, 0], snapshot["planner_start"]["progress"])
         wm_record = first_diagnostics["wm"]
         assert wm_record["unseen_before_update"] == [True]
         assert wm_record["before_fit"]["unseen_window_motion"]["count"] == 1

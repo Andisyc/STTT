@@ -389,7 +389,7 @@ def run_path_following_evaluation(
         from unilab.algos.torch.sttt.world_model.planner_online import PlannerOnlineConfig
         planner_config = PlannerOnlineConfig.from_mapping(planner_learning["online"])
         if planner_config.trajectory.kind != "straight":
-            raise ValueError("this evaluator scores a straight path; select a straight timed reference")
+            raise ValueError("this evaluator scores a straight path; select a straight reference")
     for seed in seeds:
         if _integer(seed, "seed") >= 2**32:
             raise ValueError("evaluation seed must be less than 2**32")

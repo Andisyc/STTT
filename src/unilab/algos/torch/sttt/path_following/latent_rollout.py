@@ -288,9 +288,9 @@ class PlannerTrackerRollout:
         steps = int(window_steps * horizon_windows)
         if velocity_commands is not None:
             if update_reference_commands or velocity_commands.shape != (observations.shape[0], steps, 3):
-                raise ValueError("timed commands require [batch,steps,3] and no geometric feedback")
+                raise ValueError("explicit velocity commands require [batch,steps,3] and no geometric feedback")
             if velocity_commands.device != start.command.device or velocity_commands.dtype != start.command.dtype or not bool(torch.isfinite(velocity_commands).all()):
-                raise ValueError("timed commands must be finite and match the policy")
+                raise ValueError("explicit velocity commands must be finite and match the policy")
         latent, errors, command = start.latent, start.errors, start.command
         path = start.path_state
         if path is None:

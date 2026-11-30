@@ -4,6 +4,6 @@ defaults:
   - _self_
 
 world_model_checkpoint: null
-# Both modes execute the identical timed reference and Planner–Tracker.
+# All modes follow the same path from their own measured progress.
 # frozen: no updates; wm_only: physical identification; online: WM then Planner.
 modes: []  # Explicit subset of [planner_wm_frozen, planner_wm_only, planner_wm_online].

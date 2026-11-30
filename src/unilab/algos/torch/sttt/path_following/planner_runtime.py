@@ -13,7 +13,6 @@ from omegaconf import OmegaConf
 from unilab.algos.torch.sttt.odometry_runtime import create_pose_runtime
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.latent_runtime import _ReceivingPoses, _canonical, _digest
-from unilab.algos.torch.sttt.path_following.planner_losses import timed_reference
 from unilab.algos.torch.sttt.path_following.runtime import PathFollowingController, PathFollowingRuntimeConfig
 from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory, ReferenceTrajectory
 from unilab.algos.torch.sttt.pose_data import PoseRuntimeConfig
@@ -78,7 +77,7 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
         if OmegaConf.select(cfg, path, default=False):
             raise ValueError(f"disable {path}; Planner LoRA is the only policy adaptation owner")
     if OmegaConf.select(cfg, "env.commands.resampling_time") != 0:
-        raise ValueError("the task-time reference owns nominal commands; disable command resampling")
+        raise ValueError("the reference path owns nominal commands; disable command resampling")
     root = Path(root_dir)
 
     def resolve(value):
@@ -176,11 +175,15 @@ class PlannerPathFollowingController(PathFollowingController):
         return self._zero
 
     def _command_for_step(self, command: Any) -> torch.Tensor:
-        if self._start is None:
-            raise RuntimeError("nominal command requires the physical task clock")
-        elapsed = (self.poses.clock.timestamp_ns - self._start.timestamp_ns) / 1e9
+        measured = self.collector.reference
+        if measured is None:
+            progress = self.reference_geometry.arc[:, 0]
+        elif isinstance(measured, MeasuredTrajectory):
+            progress = measured.current_state.progress
+        else:
+            raise TypeError("Planner commands require a measured trajectory")
         with torch.no_grad():
-            _, velocity = timed_reference(self.reference_geometry, elapsed, 1, self.updater.ctrl_dt)
+            _, velocity = self.reference_geometry.local_segment(progress, 1, self.updater.ctrl_dt)
             template = torch.as_tensor(command, device=velocity.device, dtype=velocity.dtype)
             return torch.cat((velocity[:, 0], template[:, 3:]), -1)
 

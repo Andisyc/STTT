@@ -20,7 +20,7 @@ from unilab.algos.torch.sttt.path_following.planner_lora import (
     adapter_parameters, adapter_state, inject_planner_lora, inject_wm_lora, load_adapter_state,
 )
 from unilab.algos.torch.sttt.path_following.planner_losses import (
-    identification_loss, planner_parameter_change, planner_trajectory_loss, timed_reference,
+    identification_loss, planner_parameter_change, planner_trajectory_loss,
 )
 from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.world_model.checkpoint import LoadedWorldModel, _safe_training_state, canonical_contract
@@ -293,8 +293,8 @@ class PlannerLoRAUpdater:
             if decision.reference is not self._reference or decision.path_state is None:
                 raise ValueError("Planner decision must belong to the current measured reference")
             horizon = self.window_steps * self.config.horizon_windows
-            target, commands = timed_reference(decision.path_state.reference,
-                (decision.timestamp_ns - decision.reference.timestamp_ns) / 1e9, horizon, self.ctrl_dt)
+            path = decision.path_state
+            target, commands = path.reference.local_segment(path.progress, horizon, self.ctrl_dt)
             anchor = tuple(self.planner_anchor.values())
             planner_rng = capture_rng(self.model)
             planner_diagnostics = {
