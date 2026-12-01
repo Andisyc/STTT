@@ -14,20 +14,42 @@ from pathlib import Path
 from launch_latent_pretraining import GIB, ROOT, Cgroup, Resources, inspect_resources
 
 
-def input_path(value: str | None, prompt: str) -> Path:
-    value = value or input(prompt).strip()
-    if not value:
-        raise ValueError("路径不能为空")
-    return Path(value).expanduser().resolve()
+def capture_inputs(train_dir: Path, val_dir: Path, wm_override: Path | None) -> tuple[Path, list[str], list[str]]:
+    train, val = (sorted(str(p.resolve()) for p in d.expanduser().rglob("episode.pt") if p.is_file())
+                  for d in (train_dir, val_dir))
+    missing = [str(d) for d, files in ((train_dir, train), (val_dir, val)) if not files]
+    if missing:
+        raise ValueError("缺少 Critic 分支采集 episode.pt：" + "、".join(missing)
+                         + "；请先用不同起点采集训练集和验证集。WM 预训练轨迹不是 Critic 归档。")
+    if set(train).intersection(val):
+        raise ValueError("训练集和验证集包含同一份 episode.pt")
 
+    if wm_override is not None:
+        wm = wm_override.expanduser().resolve()
+        if not wm.is_file():
+            raise ValueError(f"找不到 WM checkpoint：{wm}")
+        return wm, train, val
 
-def episodes(directory: Path) -> list[str]:
-    if not directory.is_dir():
-        raise ValueError(f"数据目录不存在：{directory}")
-    files = sorted(str(p.resolve()) for p in directory.rglob("episode.pt") if p.is_file())
-    if not files:
-        raise ValueError(f"{directory} 下没有 episode.pt")
-    return files
+    from unilab.algos.torch.distill.contracts.workflow import file_sha256
+
+    # The evaluator records the exact WM next to each published episode; never select by mtime.
+    candidates: set[Path] = set()
+    digests: set[str] = set()
+    for filename in (*train, *val):
+        source = Path(filename).with_name("source.json")
+        if not source.is_file():
+            raise ValueError(f"缺少模型来源记录：{source}；旧归档可用 --wm-checkpoint 指定原模型")
+        identity = json.loads(source.read_text()).get("world_model")
+        if not isinstance(identity, dict) or not isinstance(identity.get("path"), str) or not isinstance(identity.get("sha256"), str):
+            raise ValueError(f"采集记录缺少 WM 路径或摘要：{source}")
+        candidates.add(Path(identity["path"]))
+        digests.add(identity["sha256"])
+    if len(digests) != 1:
+        raise ValueError("训练集和验证集使用了不同的 WM checkpoint，不能混合训练")
+    for wm in sorted(candidates):
+        if wm.is_file() and file_sha256(wm) in digests:
+            return wm, train, val
+    raise ValueError("找不到与采集摘要匹配的 WM checkpoint：" + "、".join(map(str, sorted(candidates))))
 
 
 def service_scope(cgroup: Cgroup, resources: Resources) -> tuple[list[str], Path]:
@@ -66,19 +88,14 @@ def memory_budget(cgroup: Cgroup, dest: Path, resources: Resources) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="后台预训练双 Critic；省略路径时逐项提示输入。")
-    parser.add_argument("--wm-checkpoint")
-    parser.add_argument("--train-dir")
-    parser.add_argument("--validation-dir")
+    splits = ROOT / "outputs" / "critic_capture"
+    parser = argparse.ArgumentParser(description="读取已采集的两组分支轨迹及其 WM 来源，后台预训练双 Critic。")
+    parser.add_argument("--wm-checkpoint", type=Path, help="覆盖采集记录中的 WM 路径（例如归档迁移后）")
+    parser.add_argument("--train-dir", type=Path, default=splits / "train")
+    parser.add_argument("--validation-dir", type=Path, default=splits / "validation")
     parser.add_argument("--dry-run", action="store_true", help="打印训练命令，不提交后台任务")
     args = parser.parse_args()
-    wm = input_path(args.wm_checkpoint, "WM checkpoint 路径：")
-    if not wm.is_file():
-        raise ValueError(f"找不到 WM checkpoint：{wm}")
-    train = episodes(input_path(args.train_dir, "训练集目录："))
-    val = episodes(input_path(args.validation_dir, "独立验证集目录："))
-    if set(train).intersection(val):
-        raise ValueError("训练集和验证集包含同一份 episode.pt")
+    wm, train, val = capture_inputs(args.train_dir, args.validation_dir, args.wm_checkpoint)
     unit = f"sttt-critic-{datetime.now():%Y%m%d-%H%M%S-%f}"
     out = ROOT / "logs" / "critic_pretraining" / unit
     log = out / "train.log"

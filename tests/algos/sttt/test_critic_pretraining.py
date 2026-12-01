@@ -13,6 +13,9 @@ from test_latent_world_model import model_config, parts
 from unilab.algos.torch.sttt.path_following.critic_data import (
     CriticEpisode, CriticEpisodeWriter, CriticQuery, RealCriticSample,
 )
+from unilab.algos.torch.sttt.path_following.critic_capture_coverage import (
+    inspect_fork, measure_fork_approach, summarize_capture_coverage,
+)
 from unilab.algos.torch.sttt.path_following.critic_pretraining import (
     CROSSED, OTHER, SETTLED, EpisodeSamples, RankingConfig, ReturnTask, approach_outcomes,
     _share_fork_latents, build_critic_samples, discounted_returns, ranking_evidence, train_planner_critics,
@@ -131,6 +134,46 @@ def test_fork_ranking_uses_either_true_order_and_scores_each_head_independently(
     scores[0][1, 1] = scores[1][1, 1]  # tied prediction never earns a vote
     result = ranking_evidence([a, b], scores, RANK)
     assert result["ranking_accuracy"] == [1., 0.] and not result["eligible"]
+
+
+def test_always_reduce_scores_zero_on_continue_wins_even_when_both_heads_pass():
+    pairs = [(fork_sample("continue_turn", cost, origin=str(i)), fork_sample("reduce_turn", 1., origin=str(i)))
+             for i, cost in enumerate([.25, 2., 3., 4., 5., 6.])]
+    samples = [ep for pair in pairs for ep in pair]
+    scores = [ep.action[:, :1].expand(-1, 2) for ep in samples]
+    report = ranking_evidence(samples, scores, replace(RANK, minimum_pairs=5, minimum_accuracy=.65))
+    assert report["eligible"]
+    assert report["by_lower_cost_action"]["continue_turn"] == {
+        "pairs": 1, "correct_by_head": [0, 0], "always_choose_accuracy": 1 / 6}
+    assert report["by_lower_cost_action"]["reduce_turn"]["always_choose_accuracy"] == 5 / 6
+
+
+def test_neighbouring_settled_window_does_not_count_at_actual_fork():
+    # Window from step 1 settles; at the actual fork (2) the measured continuation crosses.
+    model = LatentWorldModel(model_config()).eval()
+    wm = LoadedWorldModel(model, {"source": {"checkpoint_sha256": "policy"}, "data": {"history_length": 4}}, {})
+    records, samples = [], []
+    for branch, last, action in [("continue_turn", -.10, .1), ("reduce_turn", -.06, -.1)]:
+        ep = episode([.25, .15, .04, .01, last])
+        rows = list(ep.samples)
+        rows[2] = replace(rows[2], env_action=torch.full_like(rows[2].env_action, action))
+        ep = replace(ep, samples=tuple(rows), provenance={**ep.provenance, "ctrl_dt": .02,
+            "trajectory": asdict(rows[0].path.reference.config),
+            "critic_branch": {"origin_id": "same", "decision_transition_id": 2, "branch": branch},
+            "capture_program": {"yaw_rate_rad_s": -.1, "approach_start_step": 0, "decision_step": 2, "near_line_m": .3}})
+        data = build_critic_samples(ep, wm, wm_checkpoint_sha256="wm", task=TASK, ranking=RANK, batch_size=8)
+        record, _ = inspect_fork(ep, data, TASK, RANK)
+        assert record["settled_window_steps"] == [1]
+        assert record["result"]["outcome"] == "crossed" and record["result"]["end_in_band_s"] == 0
+        records.append(dict(record, family="one reset", group=None))
+        samples.append(data)
+    _share_fork_latents(samples)
+    report = summarize_capture_coverage(samples, records)
+    assert report["ranking_pairs"] == 1 and report["settled_reset_families"] == 0
+    errors = torch.tensor([[x, 0.] for x in [.2, .19, .18, .17, .16, .15, -.7]])
+    assert measure_fork_approach(errors, 5, .02)["inward_m_s"] == pytest.approx(.5)
+    errors[2, 0] = -.18
+    assert measure_fork_approach(errors, 5, .02)["inward_m_s"] is None
 
 
 def test_fork_uses_one_posterior_draw_so_the_order_tests_only_the_action():

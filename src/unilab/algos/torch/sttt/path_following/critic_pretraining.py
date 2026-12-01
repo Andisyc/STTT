@@ -238,14 +238,13 @@ def _share_fork_latents(episodes: Sequence[EpisodeSamples]) -> None:
             ep.latent[index].copy_(latent)
 
 
-def ranking_evidence(episodes: Sequence[EpisodeSamples], scores: Sequence[torch.Tensor], cfg: RankingConfig) -> dict[str, Any]:
-    """One vote per physical fork, comparing both heads with the measured cost ordering."""
-    if len(scores) != len(episodes) or any(q.shape != (len(e.target), 2) or not q.isfinite().all() or not e.target.isfinite().all()
-                                            for q, e in zip(scores, episodes)):
-        raise ValueError("ranking requires two finite held-out predictions for every finite measured return")
+def qualified_fork_pairs(episodes: Sequence[EpisodeSamples]):
+    """Indices of measured continue/reduce alternatives; independent of any Critic prediction."""
     origins: dict[str, list[int]] = {}
     unpaired = 0
     for i, ep in enumerate(episodes):
+        if not ep.target.isfinite().all():
+            raise ValueError("fork evidence requires finite measured returns")
         receipt = ep.evidence.get("critic_branch")
         if receipt is None:
             unpaired += 1
@@ -254,8 +253,8 @@ def ranking_evidence(episodes: Sequence[EpisodeSamples], scores: Sequence[torch.
 
     excluded = dict(missing_branch=0, ambiguous_branch=0, decision_mismatch=0,
                     incomplete_window=0, same_env_action=0, indistinguishable_return=0)
-    matched = qualified = 0
-    correct = torch.zeros(2, dtype=torch.int64)
+    matched = 0
+    pairs = []
     for indices in origins.values():
         if len(indices) == 1:
             excluded["missing_branch"] += 1
@@ -285,13 +284,31 @@ def ranking_evidence(episodes: Sequence[EpisodeSamples], scores: Sequence[torch.
         if math.isclose(ca, cb, rel_tol=1e-5, abs_tol=1e-8):
             excluded["indistinguishable_return"] += 1
             continue
-        qualified += 1
-        correct += (scores[i][ia] > scores[j][ib] if ca > cb else scores[i][ia] < scores[j][ib]).long()
-    accuracy = (correct.double() / qualified).tolist() if qualified else [0., 0.]
-    return {"ranking_protocol": "same_origin_decision_env_action_measured_return_v1",
-            "matched_episode_pairs": matched, "ranking_pairs": qualified, "ranking_accuracy": accuracy,
-            "ranking_exclusions": excluded, "unpaired_episodes": unpaired,
-            "eligible": qualified >= cfg.minimum_pairs and min(accuracy) >= cfg.minimum_accuracy}
+        pairs.append((i, ia, j, ib, "continue_turn" if ca < cb else "reduce_turn"))
+    return pairs, {"matched_episode_pairs": matched, "ranking_pairs": len(pairs),
+                   "ranking_exclusions": excluded, "unpaired_episodes": unpaired}
+
+
+def ranking_evidence(episodes: Sequence[EpisodeSamples], scores: Sequence[torch.Tensor], cfg: RankingConfig) -> dict[str, Any]:
+    """One vote per physical fork, comparing both heads with the measured cost ordering."""
+    if len(scores) != len(episodes) or any(q.shape != (len(e.target), 2) or not q.isfinite().all()
+                                            for q, e in zip(scores, episodes)):
+        raise ValueError("ranking requires two finite held-out predictions for every finite measured return")
+    pairs, report = qualified_fork_pairs(episodes)
+    correct = {b: torch.zeros(2, dtype=torch.int64) for b in ("continue_turn", "reduce_turn")}
+    counts = dict.fromkeys(correct, 0)
+    for i, ia, j, ib, winner in pairs:
+        a, b = scores[i][ia], scores[j][ib]
+        correct[winner] += (a < b if winner == "continue_turn" else b < a).long().cpu()
+        counts[winner] += 1
+    n = len(pairs)
+    accuracy = (sum(correct.values()).double() / n).tolist() if n else [0., 0.]
+    return {**report, "ranking_protocol": "same_origin_decision_env_action_measured_return_v1",
+            "ranking_accuracy": accuracy,
+            "by_lower_cost_action": {b: {"pairs": count, "correct_by_head": correct[b].tolist(),
+                                          "always_choose_accuracy": count / n if n else None}
+                                     for b, count in counts.items()},
+            "eligible": n >= cfg.minimum_pairs and min(accuracy) >= cfg.minimum_accuracy}
 
 
 def train_planner_critics(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Path) -> dict[str, Any]:
