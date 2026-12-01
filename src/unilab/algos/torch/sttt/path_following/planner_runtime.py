@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -216,7 +217,7 @@ class PlannerPathFollowingController(PathFollowingController):
         source = pose_runtime if pose_runtime is not None else create_pose_runtime(env, config.pose)
         super().__init__(inner, playback, env, updater, config,
             pose_runtime=_ReceivingPoses(source, self._receive_poses), allow_command_changes=True,
-            reference_factory=lambda initial: MeasuredTrajectory(initial, updater.config.trajectory,
+            reference_factory=partial(MeasuredTrajectory, config=updater.config.trajectory,
                 reference=self.reference_geometry, device=parameter.device, dtype=parameter.dtype))
         updater.ego_history = self.ego_history
         self._learning_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="planner-wm-learning")

@@ -416,6 +416,7 @@ class FADAPlaybackSession(RslRlPlaybackSession):
         if self._closed:
             return
         self._closed = True
+        self.policy = None  # Unbind self._fada_policy; keep the controller available for final evidence.
         try:
             close_controller = getattr(self.controller, "close", None)
             if callable(close_controller):
@@ -424,6 +425,8 @@ class FADAPlaybackSession(RslRlPlaybackSession):
             self.wrapped_env.close()
 
     def step_once(self) -> Any:
+        if self._closed:
+            raise RuntimeError("Cannot step a closed FADA playback session.")
         # B1: 先以当前 observation/command 计算并执行第一动作.
         if self.command_program is not None:
             if self.obs is None:

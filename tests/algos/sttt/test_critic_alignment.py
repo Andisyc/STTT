@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+import gc
 import hashlib
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 import pytest
@@ -110,6 +112,17 @@ def test_terminal_and_reset_never_form_a_cross_episode_pair(tmp_path):
         session.step_once()
     finally:
         session.close()
+    with pytest.raises(RuntimeError, match='closed FADA playback session'):
+        session.step_once()
+    controller = weakref.ref(session.controller)
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del session
+        assert controller() is None, 'closed capture controller still needs cyclic GC'
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     first, second = [load_critic_episode(tmp_path / name) for name in ('capture.pt', 'capture.0001.pt')]
     assert (first.outcome, second.outcome) == ('terminated', 'recording_cut')
     assert first.episode_id != second.episode_id

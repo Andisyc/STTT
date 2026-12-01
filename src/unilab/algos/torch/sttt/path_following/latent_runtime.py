@@ -194,6 +194,7 @@ class _ReceivingPoses:
         self.source.reset()
 
     def close(self) -> None:
+        self.receive = None  # The bound callback owns the controller until this stream closes.
         self.source.close()
 
 
