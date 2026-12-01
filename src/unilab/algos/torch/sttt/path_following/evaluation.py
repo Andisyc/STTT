@@ -122,35 +122,39 @@ class _RuntimeEvidence:
         for record in controller.drain_trace():
             row = dict(record)
             row["arrival_timestamp_ns"] = arrival_ns
-            new_measurement = False
-            if record["event"] == "step":
-                self.steps += 1
-                timestamp, sequence = record["measurement_timestamp_ns"], record["sequence_id"]
-                if timestamp is not None:
-                    self.covered_steps += 1
-                    if timestamp > self.last_timestamp.get(sequence, -1):
-                        self.last_timestamp[sequence] = timestamp
-                        self.unique += 1
-                        age = int(record["observation_age_ns"])
-                        self.age_sum += age
-                        self.age_max = max(self.age_max, age)
-                        new_measurement = True
-                self.latest.update(record)
-                elapsed = record.get("online_update_elapsed_s")
-                if elapsed is not None:
-                    self.update_count += 1
-                    self.update_seconds += elapsed
-                    self.update_max_seconds = max(self.update_max_seconds, elapsed)
-                saturation = record.get("residual_saturation_fraction")
-                if saturation is not None:
-                    self.saturation_count += 1
-                    self.saturation_sum += saturation
-                    self.saturation_max = max(self.saturation_max, saturation)
-            elif record["event"] == "learning_complete":
-                self.latest.update({key: record[key] for key in ("a_updates", "context_updates", "b_updates", "wm_updates", "planner_updates", "critic_updates") if key in record})
-            row["new_measurement"] = new_measurement
+            row["new_measurement"] = self.observe(record)
             self.handle.write(json.dumps(_plain(row), allow_nan=False) + "\n")
-            self.records += 1
+
+    def observe(self, record: dict) -> bool:
+        """Accumulate one live or persisted record without emitting another trace."""
+        new_measurement = False
+        if record["event"] == "step":
+            self.steps += 1
+            timestamp, sequence = record["measurement_timestamp_ns"], record["sequence_id"]
+            if timestamp is not None:
+                self.covered_steps += 1
+                if timestamp > self.last_timestamp.get(sequence, -1):
+                    self.last_timestamp[sequence] = timestamp
+                    self.unique += 1
+                    age = int(record["observation_age_ns"])
+                    self.age_sum += age
+                    self.age_max = max(self.age_max, age)
+                    new_measurement = True
+            self.latest.update(record)
+            elapsed = record.get("online_update_elapsed_s")
+            if elapsed is not None:
+                self.update_count += 1
+                self.update_seconds += elapsed
+                self.update_max_seconds = max(self.update_max_seconds, elapsed)
+            saturation = record.get("residual_saturation_fraction")
+            if saturation is not None:
+                self.saturation_count += 1
+                self.saturation_sum += saturation
+                self.saturation_max = max(self.saturation_max, saturation)
+        elif record["event"] == "learning_complete":
+            self.latest.update({key: record[key] for key in ("a_updates", "context_updates", "b_updates", "wm_updates", "planner_updates", "critic_updates") if key in record})
+        self.records += 1
+        return new_measurement
 
     def summary(self, enabled: bool) -> dict[str, Any]:
         result = {
@@ -229,10 +233,17 @@ def _receipt_decision(runtime: DictConfig, receipt: Any) -> int:
     return receipt["decision_transition_id"]
 
 
-def _capture_evidence(path: Path, runtime: DictConfig, receipt: Any, horizon: int) -> dict:
+def _capture_evidence(path: Path, runtime: DictConfig, receipt: Any, horizon: int, *, source: dict | None = None) -> dict:
     """Use only rows sealed by the actual session, not the injected command or expected origin."""
     decision = _receipt_decision(runtime, receipt)
     episode = load_critic_episode(path)
+    if source is not None:
+        provenance = episode.provenance
+        if (episode.wm_checkpoint_sha256 != source["world_model"]["sha256"]
+                or episode.policy_checkpoint_sha256 != source["policy"]["sha256"]
+                or provenance["training_seed"] != source["seed"] or provenance["ctrl_dt"] != source["ctrl_dt"]
+                or any(provenance["capture_program"].get(k) != v for k, v in _plain(runtime).items())):
+            raise ValueError("archived critic episode does not match the requested branch and checkpoints")
     if episode.provenance.get("critic_branch") != receipt or episode.outcome != "recording_cut":
         raise ValueError("archived critic branch receipt or recording outcome differs from the session")
     if any(event["active"] for event in episode.provenance["payload_events"]):
@@ -458,14 +469,6 @@ def _run_episode(
     post_summary = post_payload.summary() if post_payload is not None else None
     condition_observed = attach_time_ns is not None if condition == "delayed_payload" else attach_time_ns is None
     complete = reason == "horizon" and failure is None and close_failure is None and condition_observed
-    branch_evidence = {}
-    if complete and return_horizon_steps is not None:
-        try:
-            branch_evidence = _capture_evidence(Path(playback_cfg.path_following.critic_episode_path),
-                playback_cfg.path_following.critic_capture, receipt, return_horizon_steps)
-        except Exception as error:
-            complete, reason = False, "error"
-            failure = {"type": type(error).__name__, "message": str(error)}
     tracking_ok = metric_summary["tracking_state"] in ("maintained", "recovered")
     if condition == "delayed_payload":
         tracking_ok = tracking_ok and post_summary is not None and post_summary["tracking_state"] in ("maintained", "recovered")
@@ -478,16 +481,19 @@ def _run_episode(
         "condition_observed": condition_observed,
         "tracking_success": complete and condition_observed and tracking_ok and metric_summary["progress_pass"],
         "runtime": evidence.summary(mode == "oat_path" or mode in _WM_MODES),
-        **branch_evidence,
     }
     if mode in _LATENT_MODES:
         summary["risk_diagnostics"] = session.controller.risk_diagnostics() if session is not None else None
-    _publish(output / "summary.json", summary)
+    if capture is not None:
+        _publish(output / "physical_end.json", {"summary": summary, "receipt": receipt})
+    else:
+        _publish(output / "summary.json", summary)
     return summary
 
 
 def run_path_following_evaluation(
     cfg: DictConfig, *, root_dir: str | Path | None = None, playback_deps: Mapping[str, Any] | None = None,
+    capture_action: str = "collect",
 ) -> dict[str, Any]:
     """Run only the explicitly listed modes/conditions/seeds. Never called by smoke unless I/O is injected."""
     if not isinstance(cfg, DictConfig):
@@ -517,6 +523,8 @@ def run_path_following_evaluation(
                                 or conditions != ["clean"] or cfg.pose_source != "simulation"):
         raise ValueError("paired critic_capture requires clean frozen Planner/WM training capture with simulation truth")
     variants = _capture_variants(program)
+    if capture_action not in ("collect", "recover", "resume") or (capture_action != "collect" and program is None):
+        raise ValueError("recover/resume require a paired critic_capture configuration")
     latent_learning = None
     if set(modes) & _LATENT_MODES:
         if not latent_keys <= set(cfg):
@@ -556,26 +564,28 @@ def run_path_following_evaluation(
         return (path if path.is_absolute() else root / path).resolve()
     policy = resolve(cfg.policy_checkpoint)
     profile = resolve(cfg.profile_path) if cfg.profile_path else None
-    _file_identity(policy)
-    if profile is not None:
-        _file_identity(profile)
-    else:
-        from unilab.algos.torch.distill.fada.legacy_deployment import legacy_profile_from_checkpoint
-        legacy_profile_from_checkpoint(torch.load(policy, map_location="meta", weights_only=True))
-        if "oat_path" in modes:
-            raise ValueError("legacy embedded-profile evaluation supports nominal/oat/latent modes, not the official-only response model")
+    identities = {}
+    if capture_action != "recover":
+        identities["policy"] = _file_identity(policy)
+        if profile is not None:
+            identities["profile"] = _file_identity(profile)
+        else:
+            from unilab.algos.torch.distill.fada.legacy_deployment import legacy_profile_from_checkpoint
+            legacy_profile_from_checkpoint(torch.load(policy, map_location="meta", weights_only=True))
+    if profile is None and "oat_path" in modes:
+        raise ValueError("legacy embedded-profile evaluation supports nominal/oat/latent modes, not the official-only response model")
     response = resolve(cfg.response_checkpoint) if "oat_path" in modes else None
     if response is not None:
         _file_identity(response)
     world_model = resolve(cfg.world_model_checkpoint) if set(modes) & _WM_MODES else None
-    if world_model is not None:
-        _file_identity(world_model)
+    if world_model is not None and capture_action != "recover":
+        identities["world_model"] = _file_identity(world_model)
     critic_checkpoint = resolve(cfg.get("critic_checkpoint_path")) if "planner_wm_critic" in modes else None
     pretrained_actor = resolve(cfg.pretrained_actor_checkpoint) if set(modes) & _LATENT_MODES and cfg.pretrained_actor_checkpoint else None
     if pretrained_actor is not None:
         _file_identity(pretrained_actor)
     output = resolve(cfg.output_dir)
-    if output.exists() and any(output.iterdir()):
+    if program is None and output.exists() and any(output.iterdir()):
         raise FileExistsError(f"evaluation output must be empty: {output}")
     cases = []
     with initialize_config_dir(version_base="1.3", config_dir=str(root / "conf/distill")):
@@ -642,56 +652,29 @@ def run_path_following_evaluation(
                             OmegaConf.update(seeded_cfg, "path_following.learning.online.trajectory", geometry, merge=True)
                             OmegaConf.update(seeded_cfg, "path_following.critic_capture", runtime, force_add=True)
                         cases.append((mode, condition, seed, seeded_cfg, suffix))
+    if program is not None:
+        from unilab.algos.torch.sttt.path_following.critic_capture_recovery import run_paired_capture
+        return run_paired_capture(cfg, output, cases, thresholds, root, playback_deps,
+                                  program["return_horizon_steps"], identities, capture_action)
     output.mkdir(parents=True, exist_ok=True)
     aggregate: dict[str, Any] = {"format": "sttt_path_following_evaluation", "schema_version": 1,
                                  "complete": False, "requested_cases": len(cases), "runs": [], "evaluation_config": _plain(cfg)}
-    if program is not None:
-        aggregate.update(valid_pairs=0, missed_pairs=0)
     _publish(output / "summary.json", aggregate)
-    origins: set[str] = set()
-    pending: list[Path] = []
     for mode, condition, seed, playback_cfg, suffix in cases:
         name = f"{mode}__{condition}__seed_{seed}{suffix}"
         if capture:
             archive = output / name / "episode.pt"
-            if program is not None:
-                archive = archive.with_suffix(".pending")
-                pending.append(archive)
             OmegaConf.update(playback_cfg, "path_following.critic_episode_path", str(archive))
         result = _run_episode(playback_cfg, mode=mode, condition=condition, seed=seed, duration_s=float(duration),
                               thresholds=thresholds, output=output / name, root=root, device=str(cfg.device), playback_deps=playback_deps,
-                              return_horizon_steps=program["return_horizon_steps"] if program is not None else None)
-        missed = result["stop_reason"] == "trigger_missed"
-        if program is not None and (result["complete"] or missed) and playback_cfg.path_following.critic_capture.branch == "reduce_turn":
-            first = aggregate["runs"][-1]
-            try:
-                if missed != (first["stop_reason"] == "trigger_missed"):
-                    raise ValueError("critic branches disagree on whether the measured trigger was reached")
-                if missed:
-                    for path in pending[-2:]:
-                        path.unlink(missing_ok=True)
-                    del pending[-2:]
-                    aggregate["missed_pairs"] += 1
-                else:
-                    _validate_pair(first, result, origins)
-                    aggregate["valid_pairs"] += 1
-            except ValueError as error:
-                result.update(complete=False, tracking_success=False, stop_reason="error",
-                              error={"type": type(error).__name__, "message": str(error)})
-                _publish(output / name / "summary.json", result)
+                              return_horizon_steps=None)
         if scan and mode in ("planner_wm_online", "planner_wm_action", "planner_wm_critic") and result["complete"]:
             result["horizon_scan"] = score_horizon_prefixes(output / name, scan, thresholds.lateral_tolerance_m)
             _publish(output / name / "summary.json", result)
         aggregate["runs"].append({"directory": name, **result})
         _publish(output / "summary.json", aggregate)
-        if result["stop_reason"] == "error" or (program is not None and not result["complete"] and not missed):
+        if result["stop_reason"] == "error":
             break  # No automatic retry or parameter search after a failed case.
-    aggregate["complete"] = len(aggregate["runs"]) == len(cases) and all(
-        run["complete"] or run["stop_reason"] == "trigger_missed" for run in aggregate["runs"])
-    for archive in pending:
-        if aggregate["complete"]:
-            archive.rename(archive.with_suffix(".pt"))
-        else:
-            archive.unlink(missing_ok=True)
+    aggregate["complete"] = len(aggregate["runs"]) == len(cases) and all(run["complete"] for run in aggregate["runs"])
     _publish(output / "summary.json", aggregate)
     return aggregate

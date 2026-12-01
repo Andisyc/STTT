@@ -14,9 +14,21 @@ from pathlib import Path
 from launch_latent_pretraining import GIB, ROOT, Cgroup, Resources, inspect_resources
 
 
+def _published_episodes(directory: Path):
+    # A batch may have stopped between two renames. Its summary is the commit marker.
+    committed = {}
+    for path in directory.expanduser().rglob("episode.pt"):
+        batch = path.parent.parent
+        if batch not in committed:
+            summary = batch / "summary.json"
+            record = json.loads(summary.read_text()) if summary.is_file() else {}
+            committed[batch] = not record.get("evaluation_config", {}).get("critic_capture") or record["complete"]
+        if committed[batch] and path.is_file():
+            yield str(path.resolve())
+
+
 def capture_inputs(train_dir: Path, val_dir: Path, wm_override: Path | None) -> tuple[Path, list[str], list[str]]:
-    train, val = (sorted(str(p.resolve()) for p in d.expanduser().rglob("episode.pt") if p.is_file())
-                  for d in (train_dir, val_dir))
+    train, val = (sorted(_published_episodes(d)) for d in (train_dir, val_dir))
     missing = [str(d) for d, files in ((train_dir, train), (val_dir, val)) if not files]
     if missing:
         raise ValueError("缺少 Critic 分支采集 episode.pt：" + "、".join(missing)

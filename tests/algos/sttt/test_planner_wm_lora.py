@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -399,14 +400,10 @@ def test_matched_evaluation_records_frozen_identification_and_dual_update_modes(
     assert all(env.closed and not env.autoreset for env in case.environments)
 
 
-@pytest.mark.parametrize("schedule", ["fixed", "miss_then_hit", "split_replay"])
-def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_actions(tmp_path, schedule):
-    """Full evaluator/session/archive on analytical I/O. The score path never follows the command."""
+def frozen_capture_case(tmp_path, schedule):
     from types import SimpleNamespace
 
     from test_path_following_evaluation import evaluation_case
-    from unilab.algos.torch.sttt.path_following.critic_data import load_critic_episode
-    from unilab.algos.torch.sttt.path_following.evaluation import run_path_following_evaluation
 
     case, original, _ = evaluation_case(tmp_path / "evaluation", modes=("planner_wm_frozen",))
     _, _, contract, model, _ = parts(tmp_path / "evaluation" / "inputs", case=case)
@@ -416,10 +413,11 @@ def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_acti
 
     def create_env(*args, **kwargs):
         env = factory(*args, **kwargs)
-        # Make the first replay pair move away from the line, or just its first
-        # branch to model a nondeterministic replay. Later sessions move inward.
-        outward_runs = {"fixed": 0, "miss_then_hit": 2, "split_replay": 1}[schedule]
-        if len(case.wrappers) < outward_runs:
+        index = len(case.wrappers)
+        outward = (schedule == "miss_then_hit" and index < 2 or
+                   schedule == "split_replay" and index == 0 or
+                   schedule == "hit_then_miss" and index >= 2)
+        if outward:
             position = env.get_base_pos
             env.get_base_pos = lambda: position() * [1., -1., 1.]
         env.capture_rollout_snapshot = lambda: SimpleNamespace(backend_state={
@@ -452,16 +450,27 @@ def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_acti
             "slow_max_m_s": .2, "fast_min_m_s": .4,
         }, force_add=True)
         fork = 7
+    return case, cfg, fork
+
+
+@pytest.mark.parametrize("schedule", ["fixed", "miss_then_hit", "split_replay"])
+def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_actions(tmp_path, schedule):
+    """Full evaluator/session/archive on analytical I/O. The score path never follows the command."""
+    from unilab.algos.torch.sttt.path_following.critic_data import load_critic_episode
+    from unilab.algos.torch.sttt.path_following.evaluation import run_path_following_evaluation
+
+    case, cfg, fork = frozen_capture_case(tmp_path, schedule)
     result = run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=case.deps)
     root = Path(cfg.output_dir)
-    assert not list(root.rglob("*.pending"))
     if schedule == "split_replay":
         assert not result["complete"] and len(result["runs"]) == 2
         assert result["runs"][0]["stop_reason"] == "trigger_missed"
         assert "disagree" in result["runs"][1]["error"]["message"]
         assert not list(root.rglob("episode.pt"))
+        assert (root / result["runs"][1]["directory"] / "episode.pending").is_file()
         return
     assert result["complete"], result
+    assert not list(root.rglob("*.pending"))
     valid_runs = result["runs"]
     if schedule == "miss_then_hit":
         assert [r["seed"] for r in valid_runs] == [17, 17, 18, 18]
@@ -498,3 +507,103 @@ def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_acti
     torch.testing.assert_close(decisions[0].current.observation_history, decisions[1].current.observation_history)
     torch.testing.assert_close(decisions[0].path.errors(), decisions[1].path.errors())
     assert not torch.equal(decisions[0].env_action, decisions[1].env_action)
+
+
+def interrupted_capture(tmp_path, schedule):
+    """Restore a crash before pair publication; keep the original requested plan."""
+    from unilab.algos.torch.sttt.path_following.evaluation import run_path_following_evaluation
+
+    case, cfg, _ = frozen_capture_case(tmp_path, schedule)
+    root = Path(cfg.output_dir)
+
+    def run(action):
+        deps = case.deps
+        if action == "recover":
+            deps = {**deps, "create_env": lambda *a, **kw: pytest.fail("recover constructed an environment")}
+        return run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=deps, capture_action=action)
+
+    expected = run("collect")
+    assert expected["complete"], expected
+    dirs = [root / row["directory"] for row in expected["runs"]]
+    for directory in dirs[:2]:
+        (directory / "episode.pt").rename(directory / "episode.pending")
+    for directory in dirs[2:]:
+        shutil.rmtree(directory)
+    (root / "summary.json").write_text(json.dumps({
+        **expected, "runs": expected["runs"][:1], "complete": False, "valid_pairs": 0, "missed_pairs": 0,
+    }))
+    return case, cfg, run, expected, dirs
+
+
+def test_recover_legacy_sealed_pair_then_resume_only_absent_seed(tmp_path):
+    case, cfg, run, expected, dirs = interrupted_capture(tmp_path, "hit_then_miss")
+    first, second, *_ = dirs
+    for directory in (first, second):
+        (directory / "physical_end.json").unlink()
+    (second / "summary.json").unlink()
+    trace = (second / "runtime.jsonl").read_text().splitlines()
+    assert json.loads(trace[-1])["event"] == "learning_complete"
+    archives = [(d / "episode.pending").read_bytes() for d in (first, second)]
+
+    prefix = run("recover")
+    assert not prefix["complete"]
+    assert prefix["runs"] == expected["runs"][:2]
+    assert (prefix["valid_pairs"], prefix["missed_pairs"]) == (1, 0)
+    assert not list(Path(cfg.output_dir).rglob("episode.pt"))
+    assert all(not d.exists() for d in dirs[2:])
+    assert archives == [(d / "episode.pending").read_bytes() for d in (first, second)]
+
+    before = len(case.environments)
+    resumed = run("resume")
+    assert resumed["complete"], resumed
+    assert len(case.environments) - before == 2
+    assert resumed["runs"][:2] == prefix["runs"]
+    assert [r["stop_reason"] for r in resumed["runs"][2:]] == ["trigger_missed"] * 2
+    assert (resumed["valid_pairs"], resumed["missed_pairs"]) == (1, 1)
+    assert archives == [(d / "episode.pt").read_bytes() for d in (first, second)]
+    assert not list(Path(cfg.output_dir).rglob("*.pending"))
+
+
+def test_recover_missing_summary_after_partial_publication_is_idempotent(tmp_path, monkeypatch):
+    from unilab.algos.torch.sttt.path_following.evaluation import run_path_following_evaluation
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from launch_planner_critics import _published_episodes
+    _, cfg, run, expected, (first, second) = interrupted_capture(tmp_path, "fixed")
+    (first / "episode.pending").rename(first / "episode.pt")
+    assert not list(_published_episodes(first.parent))
+    (second / "summary.json").unlink()
+    end = json.loads((second / "physical_end.json").read_text())
+    assert end["summary"]["metrics"] == expected["runs"][1]["metrics"]
+    assert end["receipt"] == expected["runs"][1]["critic_branch"]
+    assert run("recover") == expected
+    assert run("recover") == expected
+    assert set(_published_episodes(first.parent)) == {str(d / "episode.pt") for d in (first, second)}
+    with pytest.raises(FileExistsError):
+        run_path_following_evaluation(cfg, root_dir=ROOT)
+    assert (second / "episode.pt").is_file() and not (second / "episode.pending").exists()
+
+
+@pytest.mark.parametrize("fault", ["wrong_archive", "changed_config", "truncated_directory"])
+def test_capture_refuses_invalid_prefix_without_publication_or_recollection(tmp_path, fault):
+    case, cfg, run, _, (first, second) = interrupted_capture(tmp_path, "fixed")
+    if fault == "wrong_archive":
+        shutil.copyfile(first / "episode.pending", second / "episode.pending")
+    elif fault == "changed_config":
+        cfg.thresholds.dwell_s *= 2
+    else:
+        (second / "summary.json").unlink()
+        (second / "physical_end.json").unlink()
+        (second / "trajectory.csv").write_text("")
+    action = "resume" if fault == "truncated_directory" else "recover"
+    archives = [(d / "episode.pending").read_bytes() for d in (first, second)]
+    before = len(case.environments)
+    try:
+        result = run(action)
+    except (ValueError, OSError, RuntimeError):
+        pass
+    else:
+        assert not result["complete"]
+    assert len(case.environments) == before
+    assert archives == [(d / "episode.pending").read_bytes() for d in (first, second)]
+    assert not list(Path(cfg.output_dir).rglob("episode.pt"))
