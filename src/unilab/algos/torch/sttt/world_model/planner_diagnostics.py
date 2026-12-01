@@ -80,6 +80,8 @@ def identification_metrics(losses, fresh):
         "window_prediction_m_m_rad": prediction.cpu().tolist(),
         "window_target_m_m_rad": target.cpu().tolist(),
         "window_valid": valid.cpu().tolist(),
+        **({"action_loss": float(losses["action_loss"]), "action_count": int(losses["action_count"])}
+           if "action_loss" in losses else {}),
     }
 
 

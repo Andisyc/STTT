@@ -137,10 +137,12 @@ def test_matched_diagnostic_draws_preserve_learner_random_stream():
     torch.testing.assert_close(torch.get_rng_state(), current, atol=0, rtol=0)
 
 
-def configure_session(case, checkpoint, **online):
+def configure_session(case, checkpoint, *, critic_checkpoint=None, **online):
     node = OmegaConf.load(ROOT / "conf/distill/path_following/planner_wm_lora.yaml")
     node.save_checkpoint_path = str(checkpoint.with_suffix(".online.pt"))
     node.checkpoint_path = str(checkpoint)
+    if critic_checkpoint is not None:
+        node.critic_checkpoint_path = str(critic_checkpoint)
     node.pose.odometry_source = "simulation"
     node.update_interval_steps = 2
     node.learning = {"online": {"lora_rank": 2, "calibration_windows": 1, "replay_sequence_windows": 1, **online}}
@@ -294,6 +296,51 @@ def test_session_reencodes_after_wm_update_and_publishes_only_completed_pairs(tm
         release.set()
         session.close()
     assert all(env.closed for env in case.environments)
+
+
+def test_full_critic_cycle_uses_real_rows_and_resumes_without_offline_file(tmp_path):
+    from unilab.algos.torch.sttt.path_following.planner_critic import TwinCostCritic, save_pretrained_critic
+
+    case, _, contract, model, factory = parts(tmp_path / "inputs")
+    wm = save_world_model(tmp_path / "wm.pt", model, contract)
+    raw_policy = copy.deepcopy(case.policy)
+    # Numerical integration fixture, not a trained-robot artifact: score two analytic
+    # constant-offset paths (0 and .25 m); future cost of the second is greater.
+    geom = torch.zeros(2, 42)
+    geom[1, 0] = .25
+    heads = TwinCostCritic(model.feature_dim, geom.shape[1], hidden_dim=8)
+    with torch.no_grad():
+        for p in heads.parameters():
+            p.fill_(.1)
+        scores = heads(torch.zeros(2, model.feature_dim), geom, torch.zeros(2, 29))
+        ranking = (scores[1] > scores[0]).float().tolist()
+    base = save_pretrained_critic(tmp_path / "numerical.pt", heads, LoadedWorldModel(model, contract, {}),
+        gamma=.99, position_tolerance_m=.3, heading_tolerance_rad=.3, preview_points=8, preview_spacing_m=.15,
+        validation=dict(eligible=all(ranking), validation_examples=2, ranking_pairs=1, ranking_accuracy=ranking))
+    session = configure_session(case, wm, critic_checkpoint=base, horizon_steps=3)
+    try:
+        for _ in range(6):
+            session.step_once()
+            session.controller._finish_learning(wait=True)
+        learner = session.controller.updater
+        info = session.controller.last_update.diagnostics
+        assert info["critic"]["real_count"] > 0 and info["critic"]["synthetic_count"] > 0
+        assert learner.critic.updates > 0 and learner.planner_updates > 0
+        assert info["planner"]["horizon_s"] == pytest.approx(.06)
+        assert len(info["planner"]["after_update"]["predicted_poses_m_m_rad"][0]) == 4
+        saved = tmp_path / "resume.pt"
+        learner.save(saved)
+        base.unlink()
+        def clean_factory(physical):
+            rollout = factory(physical)
+            rollout.policy = copy.deepcopy(raw_policy)
+            return rollout
+        restored = PlannerLoRAUpdater.restore(saved, clean_factory, expected_contract=contract)
+        assert restored.update_counters() == learner.update_counters()
+        for key, tensor in learner.critic.target.state_dict().items():
+            torch.testing.assert_close(restored.critic.target.state_dict()[key], tensor, atol=0, rtol=0)
+    finally:
+        session.close()
 
 
 def test_wm_only_launcher_compose_and_real_help(tmp_path):

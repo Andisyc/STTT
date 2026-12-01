@@ -30,6 +30,8 @@ class PlannerRolloutResult:
     commands: torch.Tensor
     final_latent: LatentState
     body_delta: torch.Tensor
+    terminal_path: PathState | None = None
+    terminal_action: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -266,6 +268,49 @@ class PlannerTrackerRollout:
             next_phase = torch.where(active, next_phase, command[:, 3:7])
         return torch.cat((command[:, :3], next_phase), dim=-1)
 
+    def with_source_phase(self, previous: torch.Tensor, observation: torch.Tensor,
+                          command: torch.Tensor) -> torch.Tensor:
+        """Advance the legacy observation clock; official phase lives in the command."""
+        if self.spec.family != "legacy":
+            return observation
+        phase = (previous[:, 64:66] + self._phase_delta).remainder(2. * math.pi)
+        if self.profile.gait_clock_mode == "command_fixed":
+            phase = torch.where((command != 0).any(-1, keepdim=True), phase, previous[:, 64:66])
+        return torch.cat((observation[:, :64], phase), -1)
+
+    def advance_history(
+        self, observations: torch.Tensor, source_actions: torch.Tensor, valid: torch.Tensor,
+        next_observation: torch.Tensor, source_action: torch.Tensor, command: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Append one imagined observation and the preceding clipped SOURCE action."""
+        next_observation = self.with_source_phase(observations[:, -1], next_observation, command)
+        # The existing prefix already has deployment padding: zero for official,
+        # repeated reset observations for legacy. Shifting preserves both.
+        return (torch.cat((observations[:, 1:], next_observation[:, None]), 1),
+                torch.cat((source_actions[:, 1:], source_action[:, None]), 1),
+                torch.cat((valid[:, 1:], torch.ones_like(valid[:, :1])), 1))
+
+    def policy_step(self, observations: torch.Tensor, source_actions: torch.Tensor,
+                    valid: torch.Tensor, command: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Query the nominal deployed Planner–Tracker without advancing time."""
+        return self._policy_step(observations, source_actions, valid, command, residual=None)
+
+    def _policy_step(self, observations: torch.Tensor, source_actions: torch.Tensor,
+                     valid: torch.Tensor, command: torch.Tensor, *,
+                     residual: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        future = invoke_fada_planner(self.policy, self.spec, observations, source_actions,
+                                     command, history_valid_mask=valid)
+        if residual is not None:
+            future = compose_joint_position_residual(
+                future, residual, ctrl_dt=self.profile.ctrl_dt, position_scale=self.position_scale,
+                velocity_scale=self.velocity_scale, observation_contract=self.spec.observation_contract,
+            )
+        source = invoke_fada_idm(self.policy.idm, self.spec, observations, source_actions,
+                                 command, future, history_valid_mask=valid)[:, 0]
+        if self.profile.clip_actions is not None:
+            source = source.clamp(-self.profile.clip_actions, self.profile.clip_actions)
+        return source, self.source_to_env(source)
+
     def run(
         self,
         start: RolloutStart,
@@ -277,8 +322,11 @@ class PlannerTrackerRollout:
         stochastic_policy: bool = False,
         adaptation_context: torch.Tensor | None = None,
         velocity_commands: torch.Tensor | None = None,
+        terminal_query: bool = False,
     ) -> RolloutResult | PlannerRolloutResult:
         """Replan every tick; an optional actor supplies window-held reference offsets."""
+        if terminal_query and actor is not None:
+            raise ValueError("terminal Planner queries require nominal control without a residual actor")
         for name, value in (("window_steps", window_steps), ("horizon_windows", horizon_windows)):
             if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -302,24 +350,15 @@ class PlannerTrackerRollout:
         held_residual: torch.Tensor | None = None
         previous_residual = start.previous_residual
         decision_contexts = []
+        terminal_action = None
         with _frozen_model(self.model):
             for step in range(steps):
                 # Step zero already contains the current real observation.
                 # At future ticks, decode the just-advanced prior and pair it
                 # with the preceding clipped SOURCE command, never ENV action.
                 if step:
-                    predicted_observation = self.model.decode(latent)
-                    if self.spec.family == "legacy":
-                        phase = (observations[:, -1, 64:66] + self._phase_delta).remainder(2. * math.pi)
-                        if self.profile.gait_clock_mode == "command_fixed":
-                            phase = torch.where((command != 0).any(-1, keepdim=True), phase, observations[:, -1, 64:66])
-                        predicted_observation = torch.cat((predicted_observation[:, :64], phase), dim=-1)
-                    observations = torch.cat((observations[:, 1:], predicted_observation.unsqueeze(1)), dim=1)
-                    valid = torch.cat((valid[:, 1:], torch.ones_like(valid[:, :1])), dim=1)
-                    history_actions = torch.cat((history_actions[:, 1:], source_actions[-1].unsqueeze(1)), dim=1)
-                    if self.spec.family == "official":
-                        observations = observations.masked_fill(~valid.unsqueeze(-1), 0.)
-                        history_actions = history_actions.masked_fill(~valid.unsqueeze(-1), 0.)
+                    observations, history_actions, valid = self.advance_history(
+                        observations, history_actions, valid, self.model.decode(latent), source_actions[-1], command)
                     command = self._advance_command(command)
                     if update_reference_commands:
                         command = path.command(command)
@@ -338,25 +377,12 @@ class PlannerTrackerRollout:
                         held_residual = actor(*inputs, adaptation_context=adaptation_context)
                     residuals.append(held_residual)
                     previous_residual = held_residual
-                nominal = invoke_fada_planner(self.policy, self.spec,
-                    observations, history_actions, command, history_valid_mask=valid)
                 if actor is None:
-                    adapted = nominal
+                    source_action, action = self.policy_step(observations, history_actions, valid, command)
                 else:
                     assert held_residual is not None
-                    adapted = compose_joint_position_residual(
-                        nominal, held_residual, ctrl_dt=self.profile.ctrl_dt,
-                        position_scale=self.position_scale, velocity_scale=self.velocity_scale,
-                        observation_contract=self.spec.observation_contract,
-                    )
-                chunk = invoke_fada_idm(
-                    self.policy.idm, self.spec, observations, history_actions,
-                    command, adapted, history_valid_mask=valid,
-                )
-                source_action = chunk[:, 0]
-                if self.profile.clip_actions is not None:
-                    source_action = source_action.clamp(-self.profile.clip_actions, self.profile.clip_actions)
-                action = self.source_to_env(source_action)
+                    source_action, action = self._policy_step(observations, history_actions, valid, command,
+                                                              residual=held_residual)
                 motion = self.model.motion(latent, action)
                 body_deltas.append(motion)
                 if actor is not None:
@@ -376,11 +402,21 @@ class PlannerTrackerRollout:
                 actions.append(action)
                 source_actions.append(source_action)
                 commands.append(command)
+            if terminal_query:
+                # A read-only terminal query must not change any of the H decisions.
+                for motion in body_deltas:
+                    path = path.advance(motion)
+                observations, history_actions, valid = self.advance_history(
+                    observations, history_actions, valid, self.model.decode(latent), source_actions[-1], command)
+                _, velocity = path.reference.local_segment(path.progress, 1, self.profile.ctrl_dt)
+                terminal_command = torch.cat((velocity[:, 0], self._advance_command(command)[:, 3:]), -1)
+                _, terminal_action = self.policy_step(observations, history_actions, valid, terminal_command)
         if actor is None:
             return PlannerRolloutResult(
                 actions=torch.stack(actions, 1), source_actions=torch.stack(source_actions, 1),
                 commands=torch.stack(commands, 1), final_latent=latent,
                 body_delta=torch.stack(body_deltas, 1),
+                terminal_path=path if terminal_query else None, terminal_action=terminal_action,
             )
         final_command = self._advance_command(command)
         if update_reference_commands:

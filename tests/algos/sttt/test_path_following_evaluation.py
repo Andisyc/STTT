@@ -55,6 +55,10 @@ def test_dwell_deadband_and_recovery_loss_are_separate_evidence():
     assert summary['tracking_state'] == 'recovered'
     assert summary['recovery_entry_time_s'] == 1. and summary['recovery_confirmed_time_s'] == 2.
     assert summary['recovery_latency_s'] == 1. and summary['lateral_crossings'] == 2
+    assert summary['returned_to_near_line']
+    assert summary['lateral_speed_at_first_return_m_s'] == pytest.approx(.25)
+    assert summary['opposite_side_peak_after_return_m'] == pytest.approx(.05)
+    assert summary['observed_in_band_s'] == pytest.approx(3.)
     metric.observe(5_000_000_000, np.array([0.3, 0.]), 1.5)
     lost = metric.summary()
     assert lost['tracking_state'] == 'recovered_then_lost'
@@ -68,6 +72,28 @@ def test_missing_measurements_break_dwell_and_cannot_fill_unobserved_time():
     assert summary['observed_duration_s'] == 1. and summary['time_coverage'] == pytest.approx(1 / 3)
     with pytest.raises(ValueError, match='strictly increase'):
         metric.observe(3_000_000_000, np.zeros(2), 0.6)
+
+
+def test_horizon_scan_compares_identical_origins_and_excludes_wm_fit_overlap(tmp_path):
+    from unilab.algos.torch.sttt.path_following.horizon_scoring import score_horizon_prefixes
+
+    (tmp_path / 'source.json').write_text('{"ctrl_dt":0.02}')
+    stamps = [i * 20_000_000 for i in range(4)]
+    with (tmp_path / 'trajectory.csv').open('w', newline='') as f:
+        rows = csv.writer(f)
+        rows.writerow(('timestamp_ns', 'valid', 'ey_m', 'epsi_rad'))
+        rows.writerows((t, True, .01, .01 * i) for i, t in enumerate(stamps))
+    # The first forecast has already used a future measurement; the last lacks two future ticks.
+    forecast = {'predicted_poses_m_m_rad': [[[0, 0, 0], [0, 0, .01], [0, 0, -.01]]]}
+    with (tmp_path / 'runtime.jsonl').open('w') as f:
+        for start in stamps[:3]:
+            record = {'event': 'learning_complete', 'diagnostics': {'wm': {'end_ns': stamps[1]},
+                      'planner': {'decision_timestamp_ns': start, 'before_update': forecast, 'after_update': forecast}}}
+            f.write(json.dumps(record) + '\n')
+    report = score_horizon_prefixes(tmp_path, (1, 2), .1)
+    assert report['common_origins'] == 1
+    assert report['by_steps'][1]['all']['turn_sign_accuracy'] == 1.
+    assert report['by_steps'][2]['near_line']['turn_sign_accuracy'] == 0.
 
 
 def evaluation_case(directory, *, modes=('oat_path',), condition='clean', failure=None, delay=0):

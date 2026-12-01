@@ -4,6 +4,10 @@ defaults:
   - _self_
 
 world_model_checkpoint: null
-# All modes follow the same path from their own measured progress.
-# frozen: no updates; wm_only: physical identification; online: WM then Planner.
-modes: []  # Explicit subset of [planner_wm_frozen, planner_wm_only, planner_wm_online].
+critic_checkpoint_path: null
+capture_critic_episodes: false
+# Evaluate prefixes of the same forecast against held-out measured turns, not separate runs.
+horizon_scan_steps: []
+# planner_wm_online: original two-LoRA baseline; planner_wm_action: add dense actions;
+# planner_wm_critic: add pretrained twin critics to the same horizon and WM supervision.
+modes: []

@@ -1,6 +1,15 @@
 online:
   calibration_windows: 2
   horizon_windows: 2
+  # Null preserves the historical window-based horizon. An explicit count affects Planner only.
+  horizon_steps: null
+  action_weight: 1.0
+  critic_gamma: 0.99
+  critic_lr: 0.0001
+  critic_tau: 0.01
+  critic_dyna_weight: 1.0
+  critic_near_line_m: 0.15
+  critic_near_heading_rad: 0.25
   replay_capacity_windows: 32
   replay_sequence_windows: 2
   wm_updates_per_cycle: 1

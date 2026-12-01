@@ -7,7 +7,7 @@ import json
 import math
 import random
 from collections.abc import Mapping
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from omegaconf import DictConfig, OmegaConf
 from unilab.algos.torch.sttt.geometry import quat_to_mat
 from unilab.algos.torch.sttt.path_following.contract import _integer
 from unilab.algos.torch.sttt.path_following.evaluation_metrics import PathFollowingMetrics, PathFollowingThresholds
+from unilab.algos.torch.sttt.path_following.horizon_scoring import score_horizon_prefixes
 from unilab.algos.torch.sttt.path_following.reference import FixedStraightPath
 from unilab.algos.torch.sttt.path_following.runtime import PathFollowingController
 from unilab.algos.torch.sttt.pose_data import TimedPelvisPose
@@ -26,7 +27,7 @@ from unilab.visualization.playback_distill_sessions import create_fada_playback_
 from unilab.visualization.playback_sessions import RslRlPlaybackConfig
 
 _LATENT_MODES = {"latent_wm", "latent_wm_frozen"}
-_PLANNER_MODES = {"planner_wm_frozen", "planner_wm_only", "planner_wm_online"}
+_PLANNER_MODES = {"planner_wm_frozen", "planner_wm_only", "planner_wm_online", "planner_wm_action", "planner_wm_critic"}
 _WM_MODES = _LATENT_MODES | _PLANNER_MODES
 _MODES = {"nominal", "oat", "oat_path"} | _WM_MODES
 _CONDITIONS = {"clean", "delayed_payload"}
@@ -138,7 +139,7 @@ class _RuntimeEvidence:
                     self.saturation_sum += saturation
                     self.saturation_max = max(self.saturation_max, saturation)
             elif record["event"] == "learning_complete":
-                self.latest.update({key: record[key] for key in ("a_updates", "context_updates", "b_updates", "wm_updates", "planner_updates") if key in record})
+                self.latest.update({key: record[key] for key in ("a_updates", "context_updates", "b_updates", "wm_updates", "planner_updates", "critic_updates") if key in record})
             row["new_measurement"] = new_measurement
             self.handle.write(json.dumps(_plain(row), allow_nan=False) + "\n")
             self.records += 1
@@ -153,6 +154,7 @@ class _RuntimeEvidence:
             "a_updates": self.latest.get("a_updates"), "b_updates": self.latest.get("b_updates"),
             "context_updates": self.latest.get("context_updates"),
             "wm_updates": self.latest.get("wm_updates"), "planner_updates": self.latest.get("planner_updates"),
+            "critic_updates": self.latest.get("critic_updates"),
             "dropped_windows": self.latest.get("dropped_windows", {}),
             "expired_queries": self.latest.get("expired_queries"),
         }
@@ -188,6 +190,8 @@ def _run_episode(
         "world_model": _file_identity(playback_cfg.path_following.checkpoint_path) if mode in _WM_MODES else None,
         "actor_critic": (_file_identity(playback_cfg.path_following.pretrained_actor_checkpoint)
                          if mode in _LATENT_MODES and playback_cfg.path_following.pretrained_actor_checkpoint else None),
+        "planner_critic": (_file_identity(playback_cfg.path_following.critic_checkpoint_path)
+                           if mode == "planner_wm_critic" else None),
     }
     _publish(output / "source.json", source)
     metrics = PathFollowingMetrics(thresholds)
@@ -269,6 +273,13 @@ def _run_episode(
             session.reset()
             initial = _truth(session.env)
             reference = FixedStraightPath.from_initial_pose(initial)
+            if mode in _PLANNER_MODES:
+                trajectory = session.controller.updater.config.trajectory
+                yaw, offset = reference.heading_rad, trajectory.initial_lateral_m
+                reference = replace(reference,
+                    origin_xy=(reference.origin_xy[0] + offset * math.sin(yaw),
+                               reference.origin_xy[1] - offset * math.cos(yaw)),
+                    heading_rad=yaw + trajectory.initial_heading_rad)
             initial_timestamp = initial.timestamp_ns
             dt = float(session.env.cfg.ctrl_dt)
             steps = round(duration_s / dt)
@@ -354,7 +365,8 @@ def run_path_following_evaluation(
     expected = {"output_dir", "policy_checkpoint", "profile_path", "response_checkpoint", "pose_source", "device", "modes", "conditions", "seeds", "duration_s", "source_overrides", "thresholds"}
     latent_keys = {"world_model_checkpoint", "pretrained_actor_checkpoint", "latent_learning"}
     planner_keys = {"world_model_checkpoint", "planner_learning"}
-    if set(cfg) not in (expected, expected | latent_keys, expected | planner_keys, expected | latent_keys | planner_keys):
+    planner_options = {"critic_checkpoint_path", "capture_critic_episodes", "horizon_scan_steps"}
+    if (set(cfg) - planner_options) not in (expected, expected | latent_keys, expected | planner_keys, expected | latent_keys | planner_keys):
         raise ValueError("use an explicit response, latent or planner_wm evaluation configuration")
     raw_thresholds = OmegaConf.to_container(cfg.thresholds, resolve=True)
     if not isinstance(raw_thresholds, dict) or set(raw_thresholds) != set(PathFollowingThresholds.__dataclass_fields__):
@@ -390,6 +402,12 @@ def run_path_following_evaluation(
         planner_config = PlannerOnlineConfig.from_mapping(planner_learning["online"])
         if planner_config.trajectory.kind != "straight":
             raise ValueError("this evaluator scores a straight path; select a straight reference")
+    scan = tuple(cfg.get("horizon_scan_steps", ()))
+    if any(type(h) is not int or h < 1 for h in scan) or len(set(scan)) != len(scan):
+        raise ValueError("horizon_scan_steps must contain unique positive control-step counts")
+    capture = cfg.get("capture_critic_episodes", False)
+    if type(capture) is not bool or (capture and modes != ["planner_wm_frozen"]):
+        raise ValueError("Critic training capture requires explicitly frozen Planner/WM episodes")
     for seed in seeds:
         if _integer(seed, "seed") >= 2**32:
             raise ValueError("evaluation seed must be less than 2**32")
@@ -417,6 +435,7 @@ def run_path_following_evaluation(
     world_model = resolve(cfg.world_model_checkpoint) if set(modes) & _WM_MODES else None
     if world_model is not None:
         _file_identity(world_model)
+    critic_checkpoint = resolve(cfg.get("critic_checkpoint_path")) if "planner_wm_critic" in modes else None
     pretrained_actor = resolve(cfg.pretrained_actor_checkpoint) if set(modes) & _LATENT_MODES and cfg.pretrained_actor_checkpoint else None
     if pretrained_actor is not None:
         _file_identity(pretrained_actor)
@@ -458,7 +477,13 @@ def run_path_following_evaluation(
                     OmegaConf.update(playback_cfg, "path_following.learning.online.adapt_world_model",
                                      mode != "planner_wm_frozen", force_add=True)
                     OmegaConf.update(playback_cfg, "path_following.learning.online.adapt_planner",
-                                     mode == "planner_wm_online", force_add=True)
+                                     mode in ("planner_wm_online", "planner_wm_action", "planner_wm_critic"), force_add=True)
+                    if mode in ("planner_wm_online", "planner_wm_frozen"):
+                        OmegaConf.update(playback_cfg, "path_following.learning.online.action_weight", 0., force_add=True)
+                    elif mode in ("planner_wm_action", "planner_wm_critic") and planner_config.action_weight <= 0:
+                        raise ValueError("action-supervised comparison requires positive action_weight")
+                    OmegaConf.update(playback_cfg, "path_following.critic_checkpoint_path",
+                                     str(critic_checkpoint) if mode == "planner_wm_critic" else None, force_add=True)
                 if playback_cfg.training.task_name != "G1WalkFlat" or playback_cfg.training.sim_backend != "mujoco":
                     raise ValueError("evaluation is limited to g1_walk_flat/mujoco")
                 if OmegaConf.select(playback_cfg, "interactive.keyboard") or OmegaConf.select(playback_cfg, "demo.figure_eight.enabled") or OmegaConf.select(playback_cfg, "env.commands.heading_command") or OmegaConf.select(playback_cfg, "env.commands.resampling_time") != 0:
@@ -476,8 +501,13 @@ def run_path_following_evaluation(
     _publish(output / "summary.json", aggregate)
     for mode, condition, seed, playback_cfg in cases:
         name = f"{mode}__{condition}__seed_{seed}"
+        if capture:
+            OmegaConf.update(playback_cfg, "path_following.critic_episode_path", str(output / name / "episode.pt"))
         result = _run_episode(playback_cfg, mode=mode, condition=condition, seed=seed, duration_s=float(duration),
                               thresholds=thresholds, output=output / name, root=root, device=str(cfg.device), playback_deps=playback_deps)
+        if scan and mode in ("planner_wm_online", "planner_wm_action", "planner_wm_critic") and result["complete"]:
+            result["horizon_scan"] = score_horizon_prefixes(output / name, scan, thresholds.lateral_tolerance_m)
+            _publish(output / name / "summary.json", result)
         aggregate["runs"].append({"directory": name, **result})
         _publish(output / "summary.json", aggregate)
         if result["stop_reason"] == "error":

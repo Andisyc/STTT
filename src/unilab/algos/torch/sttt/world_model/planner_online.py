@@ -15,12 +15,14 @@ import torch
 
 from unilab.algos.torch.sttt.path_following.features import context_dimension
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
+from unilab.algos.torch.sttt.path_following.planner_critic import OnlineCostCritic, critic_geometry
+from unilab.algos.torch.sttt.path_following.critic_updates import train_critic_step
 from unilab.algos.torch.sttt.path_following.online_learning import ActorUpdateContext
 from unilab.algos.torch.sttt.path_following.planner_lora import (
     adapter_parameters, adapter_state, inject_planner_lora, inject_wm_lora, load_adapter_state,
 )
 from unilab.algos.torch.sttt.path_following.planner_losses import (
-    identification_loss, planner_parameter_change, planner_trajectory_loss,
+    action_consistency_loss, identification_loss, planner_control_loss, planner_parameter_change, planner_trajectory_loss,
 )
 from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.world_model.checkpoint import LoadedWorldModel, _safe_training_state, canonical_contract
@@ -39,6 +41,14 @@ from unilab.algos.torch.sttt.world_model.types import RolloutStart
 class PlannerOnlineConfig:
     calibration_windows: int = 2
     horizon_windows: int = 2
+    horizon_steps: int | None = None
+    action_weight: float = 1.
+    critic_gamma: float = .99
+    critic_lr: float = .0001
+    critic_tau: float = .01
+    critic_dyna_weight: float = 1.
+    critic_near_line_m: float = .15
+    critic_near_heading_rad: float = .25
     replay_capacity_windows: int = 32
     replay_sequence_windows: int = 2
     wm_updates_per_cycle: int = 1
@@ -63,6 +73,18 @@ class PlannerOnlineConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if self.horizon_steps is not None and (type(self.horizon_steps) is not int or self.horizon_steps < 1):
+            raise ValueError("horizon_steps must be a positive control-step count")
+        for name in ("action_weight", "critic_dyna_weight"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        for name in ("critic_gamma", "critic_tau", "critic_lr", "critic_near_line_m", "critic_near_heading_rad"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if self.critic_gamma >= 1 or self.critic_tau > 1 or self.critic_near_heading_rad > math.pi:
+            raise ValueError("invalid Critic discount, target update rate, or heading range")
         for name in ("wm_learning_rate", "planner_learning_rate", "lora_alpha", "max_grad_norm",
                      "position_tolerance_m", "heading_tolerance_rad", "motion_xy_tolerance_m", "motion_yaw_tolerance_rad"):
             value = getattr(self, name)
@@ -95,6 +117,7 @@ class ObservedPlannerInput:
 class PreparedPlannerUpdate:
     entries: tuple[tuple[Any, dict[str, Any], ObservedPlannerInput], ...]
     decision: ObservedPlannerInput | None
+    critic_samples: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -111,10 +134,11 @@ class PlannerLoRAUpdater:
     """The learner owns separate weights; only the control thread publishes a finished pair."""
 
     def __init__(self, loaded: LoadedWorldModel, rollout: PlannerTrackerRollout,
-                 config: PlannerOnlineConfig) -> None:
+                 config: PlannerOnlineConfig, *, critic: OnlineCostCritic | None = None) -> None:
         if loaded.model is not rollout.model:
             raise ValueError("WM learner and differentiable rollout must share one physical model")
         self.model, self.rollout, self.config = loaded.model, rollout, config
+        self.critic = critic
         self.contract = canonical_contract(loaded.contract)
         self.window_steps = int(self.contract["data"]["window_steps"])
         self.ctrl_dt = float(self.contract["data"]["ctrl_dt"])
@@ -171,7 +195,10 @@ class PlannerLoRAUpdater:
         return self.observed_windows >= self.config.calibration_windows
 
     def update_counters(self) -> dict[str, int]:
-        return {"wm_updates": self.wm_updates, "planner_updates": self.planner_updates}
+        counters = {"wm_updates": self.wm_updates, "planner_updates": self.planner_updates}
+        if self.critic is not None:
+            counters["critic_updates"] = self.critic.updates
+        return counters
 
     def begin_episode(self, reference: MeasuredTrajectory) -> None:
         if not isinstance(reference, MeasuredTrajectory):
@@ -227,14 +254,39 @@ class PlannerLoRAUpdater:
             ego_motion=inputs.ego_motion, ego_valid=inputs.ego_valid, ego_age_s=inputs.ego_age_s,
         )
 
-    def prepare_update(self, samples: Sequence[Any], decision: ActorUpdateContext | None = None) -> PreparedPlannerUpdate:
+    def prepare_update(self, samples: Sequence[Any], decision: ActorUpdateContext | None = None,
+                       *, critic_samples: Sequence = ()) -> PreparedPlannerUpdate:
         entries = tuple((sample, window_sequence(sample, self.records),
                          self._own_input(ActorUpdateContext.from_window_start(sample))) for sample in samples)
         current = None if decision is None else self._own_input(decision)
         for sample in samples:
             for control in sample.controls:
                 self.records.pop(control.transition_id)
-        return PreparedPlannerUpdate(entries, current)
+        return PreparedPlannerUpdate(entries, current, tuple(critic_samples))
+
+    def _identification(self, seed, batch):
+        start = self._encode(seed)
+        losses = identification_loss(self.model, start.latent, batch,
+            xy_tolerance_m=self.config.motion_xy_tolerance_m, yaw_tolerance_rad=self.config.motion_yaw_tolerance_rad)
+        if self.config.action_weight:
+            losses.update(action_consistency_loss(self.rollout, start, batch, losses))
+            losses["loss"] = losses["loss"] + self.config.action_weight * losses["action_loss"]
+        return losses
+
+    def _forecast(self, inputs, horizon, commands):
+        return self.rollout.run(self._encode(inputs), None, window_steps=horizon, horizon_windows=1,
+                                update_reference_commands=False, velocity_commands=commands,
+                                terminal_query=self.critic is not None)
+
+    def _control_cost(self, origin, prediction, target):
+        scales = {"position_tolerance_m": self.config.position_tolerance_m,
+                  "heading_tolerance_rad": self.config.heading_tolerance_rad}
+        if self.critic is None:
+            return planner_trajectory_loss(origin, prediction.body_delta, target, **scales), None
+        value = self.critic.planner_value(prediction.final_latent.feature(), critic_geometry(prediction.terminal_path),
+                                          prediction.terminal_action)
+        return planner_control_loss(origin, prediction.body_delta, target, value,
+                                    gamma=self.critic.gamma, **scales), value
 
     @torch.enable_grad()
     def update_prepared(self, prepared: PreparedPlannerUpdate) -> PlannerUpdateResult:
@@ -271,9 +323,7 @@ class PlannerLoRAUpdater:
             }
             for index in range(self.config.wm_updates_per_cycle):
                 self.model_optimizer.zero_grad(set_to_none=True)
-                initial = self._encode(recent[0][2]).latent
-                losses = identification_loss(self.model, initial, batch,
-                    xy_tolerance_m=self.config.motion_xy_tolerance_m, yaw_tolerance_rad=self.config.motion_yaw_tolerance_rad)
+                losses = self._identification(recent[0][2], batch)
                 if index == 0:
                     wm_diagnostics["before_fit"] = identification_metrics(losses, fresh)
                     evidence["wm_prediction_before"] = prediction_evidence(losses)
@@ -281,18 +331,19 @@ class PlannerLoRAUpdater:
                 wm_value, body_value, motion_value = (float(losses[key].detach()) for key in ("loss", "body_loss", "motion_loss"))
                 self.wm_updates += 1
             with replay_rng(self.model, wm_rng), torch.no_grad():
-                fitted = identification_loss(self.model, self._encode(recent[0][2]).latent, batch,
-                    xy_tolerance_m=self.config.motion_xy_tolerance_m, yaw_tolerance_rad=self.config.motion_yaw_tolerance_rad)
+                fitted = self._identification(recent[0][2], batch)
             wm_diagnostics["after_fit"] = identification_metrics(fitted, fresh)
             diagnostics["wm"] = wm_diagnostics
             evidence.update(wm_batch=batch, wm_start=input_evidence(recent[0][2]), wm_rng=wm_rng,
                             wm_prediction_after=prediction_evidence(fitted))
             self._last_wm_trained_window_id = recent[-1][0].window_id
+        if self.critic is not None and self.calibration_complete and prepared.critic_samples:
+            diagnostics["critic"] = train_critic_step(self.critic, self.rollout, prepared.critic_samples, self.config)
         if self.calibration_complete and prepared.decision is not None and self.config.adapt_planner:
             decision = prepared.decision.decision
             if decision.reference is not self._reference or decision.path_state is None:
                 raise ValueError("Planner decision must belong to the current measured reference")
-            horizon = self.window_steps * self.config.horizon_windows
+            horizon = self.config.horizon_steps or self.window_steps * self.config.horizon_windows
             path = decision.path_state
             target, commands = path.reference.local_segment(path.progress, horizon, self.ctrl_dt)
             anchor = tuple(self.planner_anchor.values())
@@ -309,15 +360,13 @@ class PlannerLoRAUpdater:
             for index in range(self.config.planner_updates_per_cycle):
                 self.planner_optimizer.zero_grad(set_to_none=True)
                 # Re-encode raw history AFTER WM identification; never reuse the old latent.
-                start = self._encode(prepared.decision)
-                prediction = self.rollout.run(start, None, window_steps=self.window_steps,
-                    horizon_windows=self.config.horizon_windows, update_reference_commands=False,
-                    velocity_commands=commands)
-                trajectory_loss = planner_trajectory_loss(decision.path_state.pose, prediction.body_delta, target,
-                    position_tolerance_m=self.config.position_tolerance_m, heading_tolerance_rad=self.config.heading_tolerance_rad)
+                prediction = self._forecast(prepared.decision, horizon, commands)
+                trajectory_loss, value = self._control_cost(path.pose, prediction, target)
                 change = planner_parameter_change(self.planner_parameters, anchor)
                 loss = trajectory_loss + self.config.parameter_change_scale * change
                 if index == 0:
+                    if value is not None:
+                        planner_diagnostics["terminal_mean_cost_before"] = float(value.detach().mean())
                     planner_diagnostics["before_update"] = planner_metrics(decision.path_state.pose, prediction, target,
                         ctrl_dt=self.ctrl_dt, position_tolerance_m=self.config.position_tolerance_m,
                         heading_tolerance_rad=self.config.heading_tolerance_rad)
@@ -333,11 +382,11 @@ class PlannerLoRAUpdater:
                 planner_value = float(loss.detach())
                 self.planner_updates += 1
             with replay_rng(self.model, planner_rng), torch.no_grad():
-                updated = self.rollout.run(self._encode(prepared.decision), None, window_steps=self.window_steps,
-                    horizon_windows=self.config.horizon_windows, update_reference_commands=False, velocity_commands=commands)
+                updated = self._forecast(prepared.decision, horizon, commands)
                 after_change = planner_parameter_change(self.planner_parameters, anchor)
-                after_loss = planner_trajectory_loss(decision.path_state.pose, updated.body_delta, target,
-                    position_tolerance_m=self.config.position_tolerance_m, heading_tolerance_rad=self.config.heading_tolerance_rad)
+                after_loss, after_value = self._control_cost(path.pose, updated, target)
+                if after_value is not None:
+                    planner_diagnostics["terminal_mean_cost_after"] = float(after_value.mean())
             planner_diagnostics.update(
                 after_update=planner_metrics(decision.path_state.pose, updated, target,
                     ctrl_dt=self.ctrl_dt, position_tolerance_m=self.config.position_tolerance_m,
@@ -405,6 +454,8 @@ class PlannerLoRAUpdater:
             "config": asdict(self.config), "wm_optimizer": _safe_training_state(self.model_optimizer.state_dict()),
             "planner_optimizer": _safe_training_state(self.planner_optimizer.state_dict()),
             "counters": {**self.update_counters(), "observed_windows": self.observed_windows}}
+        if self.critic is not None:
+            payload.update(schema_version=3, critic=self.critic.checkpoint_state())
         temporary = destination.with_suffix(destination.suffix + ".tmp")
         try:
             torch.save(payload, temporary)
@@ -416,14 +467,29 @@ class PlannerLoRAUpdater:
     def restore(cls, path: str | Path, rollout_factory: Any, *, device: str = "cpu",
                 expected_contract: Mapping[str, Any] | None = None) -> PlannerLoRAUpdater:
         payload = torch.load(path, map_location=device, weights_only=True)
-        if not isinstance(payload, dict) or payload.get("format") != "sttt_planner_wm_lora" or payload.get("schema_version") != 2:
-            raise ValueError("expected a version-2 dual Planner/WM LoRA checkpoint with a fixed parameter anchor")
+        if not isinstance(payload, dict) or payload.get("format") != "sttt_planner_wm_lora" or payload.get("schema_version") not in (2, 3):
+            raise ValueError("expected a fixed-anchor Planner/WM online checkpoint (v2 or v3 with Critic)")
         contract = canonical_contract(payload["contract"])
         if expected_contract is not None and contract != canonical_contract(expected_contract):
             raise ValueError("saved dual LoRA control contract differs from deployment")
-        model = LatentWorldModel(WorldModelConfig.from_mapping(payload["model_config"])).to(device)
+        dtype = payload["base_state"]["action_scale"].dtype
+        model = LatentWorldModel(WorldModelConfig.from_mapping(payload["model_config"])).to(device=device, dtype=dtype)
         model.load_state_dict(payload["base_state"], strict=True)
-        updater = cls(LoadedWorldModel(model, contract, {}), rollout_factory(model), PlannerOnlineConfig.from_mapping(payload["config"]))
+        critic = None
+        if payload["schema_version"] == 3:
+            critic = OnlineCostCritic.from_checkpoint(payload["critic"], device=device)
+        settings = dict(payload["config"])
+        # Version-2 artifacts written before dense action supervision must retain their original objective.
+        settings.setdefault("action_weight", 0.)
+        config = PlannerOnlineConfig.from_mapping(settings)
+        loaded = LoadedWorldModel(model, contract, {})
+        if critic is not None:
+            critic.validate_base(loaded, gamma=config.critic_gamma,
+                position_tolerance_m=config.position_tolerance_m, heading_tolerance_rad=config.heading_tolerance_rad,
+                preview_points=config.trajectory.preview_points, preview_spacing_m=config.trajectory.preview_spacing_m)
+            if critic.updates != payload["counters"]["critic_updates"]:
+                raise ValueError("inconsistent saved critic update counter")
+        updater = cls(loaded, rollout_factory(model), config, critic=critic)
         if list(updater.wm_targets) != payload["wm_targets"] or list(updater.planner_targets) != payload["planner_targets"]:
             raise ValueError("dual LoRA manifests differ from their architecture")
         load_adapter_state(updater.model, payload["wm_adapters"])

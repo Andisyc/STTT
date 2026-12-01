@@ -54,6 +54,11 @@ class PathFollowingMetrics:
         self._inside_peak = 0.
         self._last_sign = 0
         self._crossings = 0
+        self._approach_side = 0
+        self._approach_reached = False
+        self._approach_speed: float | None = None
+        self._overshoot_m = 0.
+        self._in_band_ns = 0
         self.samples = 0
         self.missing_samples = 0
 
@@ -73,6 +78,7 @@ class PathFollowingMetrics:
             self._previous = None
             self._inside_since = None
             self._last_sign = 0
+            self._approach_side = 0
             self._last_error = None
             self._last_progress = None
             self._last_ns = timestamp_ns
@@ -81,6 +87,15 @@ class PathFollowingMetrics:
             dt_ns = timestamp_ns - self._last_ns
             self._squared_integral += 0.5 * self._previous**2 * dt_ns
             self._squared_integral += 0.5 * error**2 * dt_ns
+            tolerance = self.thresholds.lateral_tolerance_m
+            if self._inside_since is not None and abs(error[0]) <= tolerance and abs(error[1]) <= self.thresholds.heading_tolerance_rad:
+                self._in_band_ns += dt_ns
+            # First return from outside the band; simply starting on the line is not a return.
+            if self._approach_side and not self._approach_reached and self._approach_side * error[0] <= tolerance:
+                self._approach_reached = True
+                self._approach_speed = abs(float(error[0] - self._previous[0])) * 1e9 / dt_ns
+            if self._approach_side and self._approach_reached:
+                self._overshoot_m = max(self._overshoot_m, float(-self._approach_side * error[0]))
             self._observed_ns += dt_ns
         assert forward_position_m is not None
         self.samples += 1
@@ -88,6 +103,8 @@ class PathFollowingMetrics:
         if self._initial_progress is None:
             self._initial_progress = float(forward_position_m)
         self._last_progress = float(forward_position_m)
+        if not self._approach_side and not self._approach_reached and abs(error[0]) > self.thresholds.lateral_tolerance_m:
+            self._approach_side = 1 if error[0] > 0 else -1
         inside = abs(error[0]) <= self.thresholds.lateral_tolerance_m and abs(error[1]) <= self.thresholds.heading_tolerance_rad
         if not inside:
             if self._first_excursion is None:
@@ -137,5 +154,9 @@ class PathFollowingMetrics:
             "forward_progress_m": progress,
             "progress_pass": progress is not None and progress >= self.thresholds.minimum_forward_progress_m,
             "lateral_crossings": self._crossings,
+            "returned_to_near_line": self._approach_reached,
+            "lateral_speed_at_first_return_m_s": self._approach_speed,
+            "opposite_side_peak_after_return_m": self._overshoot_m if self._approach_reached else None,
+            "observed_in_band_s": self._in_band_ns / 1e9,
             "post_recovery_peak_lateral_m": self._post_recovery_peak if self._recovery_entry is not None else None,
         }

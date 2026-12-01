@@ -266,6 +266,10 @@ class MeasuredTrajectory:
             self._states.popitem(last=False)
         return state
 
+    def cached_state(self, timestamp_ns: int) -> PathState | None:
+        """Read previously aligned geometry without advancing the controller's projection."""
+        return self._states.get(timestamp_ns)
+
     @property
     def current_state(self) -> PathState:
         return next(reversed(self._states.values()))

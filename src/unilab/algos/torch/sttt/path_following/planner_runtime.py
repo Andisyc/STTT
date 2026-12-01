@@ -1,6 +1,7 @@
 """Dual LoRA on the existing playback/pose/window lifecycle, without A or FiLM."""
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -11,8 +12,10 @@ import torch
 from omegaconf import OmegaConf
 
 from unilab.algos.torch.sttt.odometry_runtime import create_pose_runtime
+from unilab.algos.torch.sttt.path_following.critic_data import AlignedCriticData, CriticEpisodeWriter, RealCriticSample
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.latent_runtime import _ReceivingPoses, _canonical, _digest
+from unilab.algos.torch.sttt.path_following.planner_critic import OnlineCostCritic, PretrainedCostCritic, load_pretrained_critic
 from unilab.algos.torch.sttt.path_following.runtime import PathFollowingController, PathFollowingRuntimeConfig
 from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory, ReferenceTrajectory
 from unilab.algos.torch.sttt.pose_data import PoseRuntimeConfig
@@ -23,12 +26,27 @@ from unilab.algos.torch.sttt.world_model.sequence_collection import CausalEgoHis
 
 
 @dataclass(frozen=True)
+class PlannerRuntimeConfig(PathFollowingRuntimeConfig):
+    critic_episode_path: Path | None
+    capture_provenance: dict[str, Any] | None
+    wm_checkpoint_sha256: str | None
+
+
+def _critic_contract(learning: PlannerOnlineConfig) -> dict[str, Any]:
+    return dict(gamma=learning.critic_gamma, position_tolerance_m=learning.position_tolerance_m,
+                heading_tolerance_rad=learning.heading_tolerance_rad,
+                preview_points=learning.trajectory.preview_points,
+                preview_spacing_m=learning.trajectory.preview_spacing_m)
+
+
+@dataclass(frozen=True)
 class PlannerRuntimeSetup:
     loaded: LoadedWorldModel
     learning: PlannerOnlineConfig
-    runtime: PathFollowingRuntimeConfig
+    runtime: PlannerRuntimeConfig
     resume_checkpoint_path: Path | None
     save_checkpoint_path: Path | None
+    pretrained_critic: PretrainedCostCritic | None
 
     def bind(self, playback: Any, env: Any) -> PlannerLoRAUpdater:
         source = self.loaded.contract["source"]
@@ -50,12 +68,24 @@ class PlannerRuntimeSetup:
                                          target_action_scale=actual["target_action_scale"])
 
         if self.resume_checkpoint_path is None:
-            updater = PlannerLoRAUpdater(self.loaded, rollout_factory(self.loaded.model), self.learning)
+            critic = None if self.pretrained_critic is None else OnlineCostCritic(
+                self.pretrained_critic, rank=self.learning.lora_rank, alpha=self.learning.lora_alpha,
+                lr=self.learning.critic_lr, tau=self.learning.critic_tau, dyna_weight=self.learning.critic_dyna_weight,
+                max_grad_norm=self.learning.max_grad_norm, device=next(self.loaded.model.parameters()).device)
+            updater = PlannerLoRAUpdater(self.loaded, rollout_factory(self.loaded.model), self.learning, critic=critic)
         else:
             updater = PlannerLoRAUpdater.restore(self.resume_checkpoint_path, rollout_factory,
                 device=str(next(self.loaded.model.parameters()).device), expected_contract=self.loaded.contract)
             if updater.config != self.learning:
                 raise ValueError("online resume changed the dual LoRA learning configuration")
+            if updater.critic is not None:
+                if not self.learning.adapt_world_model or not self.learning.adapt_planner or self.learning.action_weight <= 0:
+                    raise ValueError("a resumed critic requires Planner, WM and positive action supervision")
+                updater.critic.validate_base(self.loaded, **_critic_contract(self.learning))
+                if self.pretrained_critic is not None:
+                    updater.critic.validate_pretrained(self.pretrained_critic)
+            elif self.pretrained_critic is not None:
+                raise ValueError("cannot add a critic to a no-critic online checkpoint")
         if self.save_checkpoint_path is not None:
             updater.configure_diagnostics(self.save_checkpoint_path)
         return updater
@@ -67,7 +97,9 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
     values = OmegaConf.to_container(node, resolve=True) if OmegaConf.is_config(node) else dict(node)
     required = {"enabled", "mode", "checkpoint_path", "learning_config_path", "learning", "update_interval_steps",
                 "max_cached_queries", "max_pending_windows", "max_trace_records", "pose", "resume_checkpoint_path", "save_checkpoint_path"}
-    if not isinstance(values, dict) or set(values) != required or values["enabled"] is not True or values["mode"] != "planner_wm_lora":
+    if (not isinstance(values, dict) or not required <= set(values)
+            or set(values) - required - {"critic_checkpoint_path", "critic_episode_path"}
+            or values["enabled"] is not True or values["mode"] != "planner_wm_lora"):
         raise ValueError("use path_following=planner_wm_lora; A/FiLM configuration is not accepted")
     if playback_cfg.action_mode != "policy" or int(playback_cfg.num_envs) != 1 or playback_cfg.keyboard:
         raise ValueError("dual LoRA requires one policy environment without keyboard control")
@@ -119,18 +151,47 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
     resume, save = resolve(values["resume_checkpoint_path"]), resolve(values["save_checkpoint_path"])
     if save is not None and save.exists() and save != resume:
         raise FileExistsError("select a new online output or explicitly resume that checkpoint")
-    return PlannerRuntimeSetup(loaded, PlannerOnlineConfig.from_mapping(learning["online"]),
-                               PathFollowingRuntimeConfig(pose=pose, **counts), resume, save)
+    learning = PlannerOnlineConfig.from_mapping(learning["online"])
+    critic_path = resolve(values.get("critic_checkpoint_path"))
+    episode_path = resolve(values.get("critic_episode_path"))
+    provenance = wm_digest = pretrained = None
+    if critic_path is not None:
+        if not learning.adapt_world_model or not learning.adapt_planner or learning.action_weight <= 0:
+            raise ValueError("a critic base requires Planner, WM and positive action supervision")
+        pretrained = load_pretrained_critic(critic_path, loaded, **_critic_contract(learning))
+    if episode_path is not None:
+        if (critic_path is not None or resume is not None or learning.adapt_planner or learning.adapt_world_model
+                or pose.odometry_source != "simulation"):
+            raise ValueError("offline critic capture requires fresh frozen Planner/WM and simulation ground truth")
+        if episode_path.exists() or episode_path == save:
+            raise FileExistsError("select a new, separate critic episode output")
+        with model_path.open("rb") as handle:
+            wm_digest = _digest(handle)
+        provenance = dict(task=cfg.training.task_name, sim_backend=cfg.training.sim_backend,
+                          training_seed=OmegaConf.select(cfg, "training.seed"), torch_seed=torch.initial_seed(),
+                          env=OmegaConf.to_container(cfg.env, resolve=True, enum_to_str=True),
+                          trajectory=asdict(learning.trajectory), ctrl_dt=profile.ctrl_dt,
+                          behavior="frozen_checkpoint_planner_tracker", action_frame="executed_env_input")
+    runtime = PlannerRuntimeConfig(pose=pose, **counts, critic_episode_path=episode_path,
+                                  wm_checkpoint_sha256=wm_digest, capture_provenance=provenance)
+    return PlannerRuntimeSetup(loaded, learning, runtime, resume, save, pretrained)
 
 
 class PlannerPathFollowingController(PathFollowingController):
     """The session still owns every physical step; learning never queries the simulator."""
 
     def __init__(self, inner: Any, playback: Any, env: Any, updater: PlannerLoRAUpdater,
-                 config: PathFollowingRuntimeConfig, *, pose_runtime: Any = None,
+                 config: PlannerRuntimeConfig, *, pose_runtime: Any = None,
                  save_checkpoint_path: Path | None = None) -> None:
         self.ego_history = CausalEgoHistory(max_records=config.max_cached_queries)
         self.save_checkpoint_path = save_checkpoint_path
+        self._critic_data = (AlignedCriticData(config.max_cached_queries, playback.spec.history_length)
+                             if updater.critic is not None or config.critic_episode_path is not None else None)
+        self._critic_samples: deque[RealCriticSample] = deque(maxlen=config.max_cached_queries)
+        self._critic_alignment = None
+        self._critic_writer: CriticEpisodeWriter | None = None
+        self._capture_count = 0
+        self._capture_outcome = "recording_cut"
         self.last_pose_update = None
         parameter = next(updater.model.parameters())
         self.reference_geometry = ReferenceTrajectory.generate(updater.config.trajectory,
@@ -164,7 +225,9 @@ class PlannerPathFollowingController(PathFollowingController):
         return self._learning_future is None
 
     def _run_learning(self, samples, decision):
-        prepared = self.updater.prepare_update(samples, decision)
+        self._consume_alignment()
+        prepared = self.updater.prepare_update(samples, decision, critic_samples=tuple(self._critic_samples))
+        self._critic_samples.clear()
         self._submitted_timestamp = -1 if decision is None else decision.timestamp_ns
         self._learning_future = self._learning_executor.submit(self.updater.update_prepared, prepared)
         return None
@@ -189,17 +252,65 @@ class PlannerPathFollowingController(PathFollowingController):
 
     def _receive_poses(self, update: Any, now_ns: int) -> None:
         self.last_pose_update = update
+        if self._critic_data is not None:
+            self._critic_alignment = update
         self.ego_history.add(update.received_poses)
         record = self.updater.records.get(self._steps)
         if record is not None:
             ego, valid, age = self.ego_history.at(now_ns)
             record.update(next_ego_motion=ego, next_ego_valid=valid, next_ego_age_s=age)
 
+    def _transform(self, query):
+        transformed = super()._transform(query)
+        if self._critic_data is not None:
+            clock, owned = self._queries[self._steps]
+            if self.config.critic_episode_path is not None and self._critic_writer is None:
+                path = self.config.critic_episode_path
+                if self._capture_count:
+                    path = path.with_name(f"{path.stem}.{self._capture_count:04d}{path.suffix}")
+                self._critic_writer = CriticEpisodeWriter(path, wm_checkpoint_sha256=self.config.wm_checkpoint_sha256,
+                    policy_checkpoint_sha256=self.updater.contract["source"]["checkpoint_sha256"],
+                    provenance=self.config.capture_provenance, episode_index=self._capture_count)
+                self._capture_count += 1
+            with torch.no_grad():
+                row = self._critic_data.query(self._steps, clock, owned, self.ego_history.at(clock.timestamp_ns),
+                                              self.updater.rollout.source_to_env)
+                if row is not None:
+                    self._accept_critic_sample(row)
+        return transformed
+
+    def _accept_critic_sample(self, sample: RealCriticSample) -> None:
+        if self._critic_writer is not None:
+            self._critic_writer.append(sample)
+        if self.updater.critic is not None:
+            self._critic_samples.append(sample)
+
+    def _consume_alignment(self) -> None:
+        update, self._critic_alignment = self._critic_alignment, None
+        if update is not None and self.collector.reference is not None:
+            for row in self._critic_data.aligned(update, self.collector.reference, self.updater.records,
+                                                 require_truth=self._critic_writer is not None):
+                self._accept_critic_sample(row)
+
+    def _record(self, clock) -> None:
+        # No learning submission at most ticks: still consume the verified aligned intervals exactly once.
+        self._consume_alignment()
+        super()._record(clock)
+
     def on_env_step(self, *, executed_action: Any, next_observation: Any, done: Any = None) -> dict[str, float | int]:
         if self._closed or self._failed or self._terminal or self._before is None:
             raise RuntimeError("no live Planner query to complete")
         try:
-            if done is None or not bool(torch.as_tensor(done).any()):
+            terminal = done is not None and bool(torch.as_tensor(done).any())
+            if self._critic_writer is not None:
+                state = self.env.state
+                if terminal:
+                    self._capture_outcome = ("terminated" if np.any(state.terminated) else
+                                             "timeout" if np.any(state.truncated) else "done_unknown")
+                else:
+                    # A terminal step may already expose reset-row payload truth in its info carrier.
+                    self._critic_writer.payload(self._steps, state.info)
+            if not terminal:
                 before, query = self._queries[self._steps]
                 compact = self.playback.project_observation(next_observation).detach()
                 source_action = self.playback.last_source_action
@@ -222,10 +333,26 @@ class PlannerPathFollowingController(PathFollowingController):
                 self._fail(str(error))
             raise
 
+    def _finish_capture(self, default: str) -> None:
+        if self._critic_writer is not None:
+            writer, self._critic_writer = self._critic_writer, None
+            outcome = self._capture_outcome
+            if self._failed:
+                update = self.last_pose_update
+                outcome = ("localization_failure" if self.collector.halted or update is not None and
+                           (update.invalidated or update.status == "lost") else "runtime_error")
+            writer.finish(default if outcome == "recording_cut" else outcome)
+            self._capture_outcome = "recording_cut"
+
     def reset(self, done: Any = None) -> None:
         if done is not None and not bool(torch.as_tensor(done).any()):
             return
         self._finish_learning(wait=True)
+        self._finish_capture("reset")
+        if self._critic_data is not None:
+            self._critic_data.reset()
+        self._critic_samples.clear()
+        self._critic_alignment = None
         self.ego_history.clear()
         self.last_pose_update = None
         self.updater.discard_pending()
@@ -235,7 +362,13 @@ class PlannerPathFollowingController(PathFollowingController):
         if self._closed:
             return
         try:
-            self._finish_learning(wait=True)
+            try:
+                self._finish_learning(wait=True)
+            except Exception:
+                self._capture_outcome = "runtime_error"
+                raise
+            finally:
+                self._finish_capture("recording_cut")
             if self.save_checkpoint_path is not None and not self._failed:
                 self.updater.save(self.save_checkpoint_path)
         finally:

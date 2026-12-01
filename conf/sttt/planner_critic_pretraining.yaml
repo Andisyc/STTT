@@ -1,0 +1,31 @@
+# Offline only: frozen closed-loop simulation captures, no policy or simulator invocation.
+wm_checkpoint_path: ???
+output_checkpoint_path: ???
+data:
+  train_files: []
+  validation_files: []
+task:
+  gamma: 0.99
+  # Complete measured windows only. At 459 ticks the omitted discount multiplier is < 1%.
+  return_horizon_steps: 459
+  position_tolerance_m: 0.3
+  heading_tolerance_rad: 0.3
+  preview_points: 8
+  preview_spacing_m: 0.15
+ranking:
+  near_line_m: 0.30
+  crossing_deadband_m: 0.02
+  settled_lateral_m: 0.05
+  settled_heading_rad: 0.15
+  dwell_steps: 10
+  minimum_dwell_progress_m: 0.02
+  lateral_match_m: 0.02
+  minimum_pairs: 5  # distinct ordered episode pairs; never counts repeated adjacent frames
+  minimum_accuracy: 0.65  # each head must pass independently
+training:
+  hidden_dim: 128
+  batch_size: 256
+  updates: 10000
+  learning_rate: 0.0003
+device: cuda
+seed: 0
