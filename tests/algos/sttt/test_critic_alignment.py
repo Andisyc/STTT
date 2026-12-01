@@ -123,12 +123,14 @@ def test_terminal_and_reset_never_form_a_cross_episode_pair(tmp_path):
 class _MeasuredApproach(SyntheticEnv):
     """Analytical physical I/O only. State includes height even though the policy does not see it."""
 
-    def __init__(self, override, height):
+    def __init__(self, override, height, trace):
+        self.trace = trace
         super().__init__(override)
         self.height = height
 
     def get_base_pos(self):
-        return np.array([[.01 * self.tick, .003 * self.tick, self.height]], dtype=np.float64)
+        y = .003 * self.tick if self.trace is None else self.trace[self.tick] - self.trace[0]
+        return np.array([[.01 * self.tick, y, self.height]], dtype=np.float64)
 
     def capture_rollout_snapshot(self):
         state = np.concatenate((self.get_base_pos(), self.get_base_quat(), self.get_base_ang_vel(),
@@ -146,7 +148,8 @@ def branch_session(tmp_path):
     case.deps['load_fada_policy'] = lambda *a, **kw: deepcopy(loader(*a, **kw))
     case.cfg.env.commands.vel_limit = [[.4, 0., 0.], [.4, 0., 0.]]  # sampling, NOT policy support
 
-    def create(name, branch, *, lateral=-.02, near=.015, yaw=.5, height=.8, delay=0, delayed_ego=False):
+    def create(name, branch, *, lateral=-.02, near=.015, yaw=.5, height=.8, delay=0, delayed_ego=False,
+               trace=None, trigger=None, decision=3):
         node = OmegaConf.load(ROOT / 'conf/distill/path_following/planner_wm_lora.yaml')
         node.checkpoint_path = str(wm)
         archive = tmp_path / f'{name}.pt'
@@ -155,11 +158,13 @@ def branch_session(tmp_path):
         node.learning = {'online': {'adapt_world_model': False, 'adapt_planner': False,
                                     'trajectory': {'initial_lateral_m': lateral}}}
         node.critic_capture = dict(branch=branch, yaw_rate_rad_s=yaw, approach_start_step=1,
-            decision_step=3, near_line_m=near, source_command_bounds=dict(policy_sha256=digest,
+            decision_step=decision, near_line_m=near, source_command_bounds=dict(policy_sha256=digest,
             ranges=[[-.6, 1.], [-.4, .4], [-.8, .8]]))
+        if trigger is not None:
+            node.critic_capture.trigger = trigger
         case.cfg.path_following = node
         case.cfg.online_adaptation.enabled = False
-        case.deps['create_env'] = lambda *_, env_cfg_override, **__: _MeasuredApproach(env_cfg_override, height)
+        case.deps['create_env'] = lambda *_, env_cfg_override, **__: _MeasuredApproach(env_cfg_override, height, trace)
         poses = _DelayedReceipts if delayed_ego else DelayedPoses
         case.deps['create_pose_runtime'] = lambda env, config: poses(env, config, delay=delay)
         session = create_session(case)
@@ -252,3 +257,62 @@ def test_capture_uses_only_bound_source_ranges():
         prepare(embedded, source_command_bounds=dict(policy_sha256=digest, ranges=[[0., .8], [-.4, .4], [-.7, .6]]))
     with pytest.raises(ValueError, match='exceeds'):
         prepare(embedded, yaw_rate_rad_s=.7)
+
+
+# Replay the measured lateral error from seed 0, ticks 50..55; only the suffix is hypothetical.
+_OUTWARD = (.0627686071, .0638950009, .0654016996, .0662331143, .0666000119, .0667659760)
+_TRACE = (*_OUTWARD, .063, .0625, .062, .0615, .061)
+_TRIGGER = dict(first_step=5, last_step=8, scenario='left_slow', lateral_band_m=[.04971868, .06971868],
+                crossing_deadband_m=.01, slow_max_m_s=.0440244, fast_min_m_s=.1004303)
+
+
+@pytest.mark.parametrize('branch', ['continue_turn', 'reduce_turn'])
+def test_first_match_skips_outward_nominal_fork_then_resets(branch_session, branch):
+    session, archive = branch_session('dynamic', branch, lateral=_TRACE[0], near=.08, yaw=-.28,
+                                      trace=_TRACE, trigger=_TRIGGER, decision=5)
+    try:
+        for episode in range(2):
+            if episode:
+                session.reset()
+            for step in range(9):
+                session.step_once()
+                receipt = session.controller.critic_branch_receipt
+                if step < 6:
+                    assert receipt is None
+                else:
+                    assert receipt['decision_transition_id'] == 6
+    finally:
+        session.close()
+    for path in (archive, archive.with_name('dynamic.0001.pt')):
+        rows = load_critic_episode(path).samples
+        last_turn = 6 if branch == 'continue_turn' else 5
+        assert [row.current.command[0, 2].item() for row in rows] == pytest.approx(
+            [-.28 if 1 <= i <= last_turn else 0. for i in range(8)])
+
+
+@pytest.mark.parametrize(('delay', 'last'), [(0, 5), (1, 8)])
+def test_out_of_window_or_delayed_trigger_cannot_create_receipt(branch_session, delay, last):
+    session, archive = branch_session('miss', 'reduce_turn', lateral=_TRACE[0], near=.08, yaw=-.28, trace=_TRACE,
+                                      delay=delay, trigger=dict(_TRIGGER, last_step=last), decision=5)
+    try:
+        for _ in range(last + 1):
+            session.step_once()
+        assert session.controller.critic_branch_receipt is None
+    finally:
+        session.close()
+    with pytest.raises(ValueError, match='trigger_missed.*missing critic_branch'):
+        load_critic_episode(archive)
+
+
+@pytest.mark.parametrize('override', [
+    dict(first_step=True), dict(first_step=1), dict(last_step=4), dict(extra=True),
+    dict(scenario='right_slow'), dict(lateral_band_m=[0., .07]), dict(lateral_band_m=[.05, .09]),
+    dict(slow_max_m_s=.11), dict(fast_min_m_s=float('nan')), dict(crossing_deadband_m=False),
+])
+def test_invalid_trigger_is_rejected_before_capture(override):
+    digest = 'a' * 64
+    spec = dict(branch='continue_turn', approach_start_step=1, decision_step=5, near_line_m=.08,
+                yaw_rate_rad_s=-.28, source_command_bounds=dict(policy_sha256=digest,
+                ranges=[[0., .8], [-.4, .4], [-.6, .6]]), trigger=dict(_TRIGGER, **override))
+    with pytest.raises(ValueError, match='trigger'):
+        CriticCaptureProgram.prepare(spec, source_profile={}, policy_digest=digest, command_dim=3, nominal_speed=.4)

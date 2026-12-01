@@ -18,7 +18,11 @@ from omegaconf import DictConfig, OmegaConf
 
 from unilab.algos.torch.sttt.geometry import quat_to_mat
 from unilab.algos.torch.sttt.path_following.contract import _integer
+from unilab.algos.torch.sttt.path_following.critic_capture import validate_trigger
+from unilab.algos.torch.sttt.path_following.critic_capture_coverage import measure_fork_approach
 from unilab.algos.torch.sttt.path_following.critic_data import load_critic_episode
+from unilab.algos.torch.sttt.path_following.critic_pretraining import _fragments
+from unilab.algos.torch.sttt.path_following.critic_replenishment import classify_approach
 from unilab.algos.torch.sttt.path_following.evaluation_metrics import PathFollowingMetrics, PathFollowingThresholds
 from unilab.algos.torch.sttt.path_following.horizon_scoring import score_horizon_prefixes
 from unilab.algos.torch.sttt.path_following.reference import FixedStraightPath
@@ -178,7 +182,7 @@ class _RuntimeEvidence:
 def _capture_variants(program: Any) -> list[tuple[str, dict, dict | None]]:
     if program is None:
         return [("", {}, None)]
-    if (not isinstance(program, dict) or set(program) - {"source_command_bounds"} !=
+    if (not isinstance(program, dict) or set(program) - {"source_command_bounds", "trigger"} !=
             {"cases", "near_line_m", "return_horizon_steps"}):
         raise ValueError("critic_capture requires cases, near_line_m and return_horizon_steps")
     cases, radius, horizon = program["cases"], program["near_line_m"], program["return_horizon_steps"]
@@ -202,6 +206,10 @@ def _capture_variants(program: Any) -> list[tuple[str, dict, dict | None]]:
             raise ValueError("critic_capture cases must be unique")
         seen.add(identity)
         shared = {k: case[k] for k in _APPROACH}
+        if "trigger" in program:
+            trigger = program["trigger"]
+            validate_trigger(trigger, case["approach_start_step"], case["decision_step"], radius, case["yaw_rate_rad_s"])
+            shared["trigger"] = trigger
         if "source_command_bounds" in program:
             shared["source_command_bounds"] = program["source_command_bounds"]
         geometry = {k: case[k] for k in _GEOMETRY}
@@ -210,14 +218,20 @@ def _capture_variants(program: Any) -> list[tuple[str, dict, dict | None]]:
     return variants
 
 
-def _capture_evidence(path: Path, runtime: DictConfig, receipt: Any, horizon: int) -> dict:
-    """Use only rows sealed by the actual session, not the injected command or expected origin."""
-    decision = runtime.decision_step
+def _receipt_decision(runtime: DictConfig, receipt: Any) -> int:
+    trigger = runtime.get("trigger")
+    first, last = (trigger.first_step, trigger.last_step) if trigger is not None else (runtime.decision_step,) * 2
     if (not isinstance(receipt, dict) or set(receipt) != {"branch", "decision_transition_id", "origin_id"}
             or receipt["branch"] != runtime.branch or type(receipt["decision_transition_id"]) is not int
-            or receipt["decision_transition_id"] != decision or not isinstance(receipt["origin_id"], str)
+            or not first <= receipt["decision_transition_id"] <= last or not isinstance(receipt["origin_id"], str)
             or len(receipt["origin_id"]) != 64 or any(c not in "0123456789abcdef" for c in receipt["origin_id"])):
         raise ValueError("missing or invalid physical critic branch receipt")
+    return receipt["decision_transition_id"]
+
+
+def _capture_evidence(path: Path, runtime: DictConfig, receipt: Any, horizon: int) -> dict:
+    """Use only rows sealed by the actual session, not the injected command or expected origin."""
+    decision = _receipt_decision(runtime, receipt)
     episode = load_critic_episode(path)
     if episode.provenance.get("critic_branch") != receipt or episode.outcome != "recording_cut":
         raise ValueError("archived critic branch receipt or recording outcome differs from the session")
@@ -226,6 +240,19 @@ def _capture_evidence(path: Path, runtime: DictConfig, receipt: Any, horizon: in
     # Each archived interval already has a real successor query. Require a full contiguous return.
     rows = [r for r in episode.samples if decision <= r.transition_id < decision + horizon]
     dt_ns = round(episode.provenance["ctrl_dt"] * 1e9)
+    trigger = runtime.get("trigger")
+    if trigger is not None:
+        dt = episode.provenance["ctrl_dt"]
+        lag = max(1, round(.1 / dt))
+        for fragment in _fragments(episode, dt_ns):
+            index = decision - fragment[0].transition_id
+            if lag <= index < len(fragment):
+                errors = torch.cat([row.path.errors() for row in fragment[index - lag:index + 1]])
+                approach = measure_fork_approach(errors, lag, dt)
+                if classify_approach(approach["lateral_m"], approach["inward_m_s"], trigger) == trigger.scenario:
+                    break
+        else:
+            raise ValueError("archived pre-action measurements do not support the critic trigger")
     if (len(rows) != horizon or any(r.transition_id != decision + i or abs(r.end_ns - r.start_ns - dt_ns) > 1
                                     or i and r.start_ns != rows[i - 1].end_ns for i, r in enumerate(rows))):
         raise ValueError("critic fork lacks a contiguous measured return and real successor")
@@ -281,7 +308,8 @@ def _run_episode(
     attach_time_ns: int | None = None
     completed_steps = 0
     receipt = None
-    fork_step = playback_cfg.path_following.critic_capture.decision_step if return_horizon_steps is not None else None
+    capture = playback_cfg.path_following.critic_capture if return_horizon_steps is not None else None
+    trigger = capture.get("trigger") if capture is not None else None
     reason, failure, close_failure = "error", None, None
     evidence = None
     with (output / "trajectory.csv").open("w", newline="", buffering=1) as trajectory, (output / "runtime.jsonl").open("w", buffering=1) as runtime_file:
@@ -311,6 +339,8 @@ def _run_episode(
             dx, dy = pose.navigation_from_pelvis[:2, 3] - np.asarray(reference.origin_xy)
             progress = float(math.cos(reference.heading_rad) * dx + math.sin(reference.heading_rad) * dy)
             active, attached, mass = _payload(session.info)
+            if trigger is not None and (active or attached):
+                raise ValueError("critic branch capture observed an active payload")
             event_time = None
             if attached:
                 if interval_start_ns is None or attach_time_ns is not None:
@@ -363,7 +393,7 @@ def _run_episode(
             steps = round(duration_s / dt)
             if not math.isfinite(dt) or dt <= 0 or steps < 1 or not math.isclose(steps * dt, duration_s, rel_tol=0, abs_tol=1e-9):
                 raise ValueError("evaluation duration must be a positive integer number of actual control periods")
-            if fork_step is not None and steps < fork_step + return_horizon_steps + 1:
+            if capture is not None and steps < (trigger.last_step if trigger is not None else capture.decision_step) + return_horizon_steps + 1:
                 raise ValueError("duration must leave a complete critic return and real successor after the fork")
             if resolved is None:
                 raise ValueError("evaluation requires the actual resolved policy checkpoint")
@@ -382,8 +412,6 @@ def _run_episode(
                 start_ns = previous_timestamp
                 session.step_once()
                 completed_steps += 1
-                if fork_step is not None and completed_steps == fork_step + 1:
-                    receipt = session.controller.critic_branch_receipt
                 observe_truth(completed=True, interval_start_ns=start_ns)
                 state = session.env.state
                 if bool(np.any(state.terminated)):
@@ -392,6 +420,17 @@ def _run_episode(
                 if bool(np.any(state.truncated)):
                     reason = "truncated"
                     break
+                if capture is not None:
+                    current = session.controller.critic_branch_receipt
+                    if receipt is None and current is not None:
+                        if _receipt_decision(capture, current) != completed_steps - 1:
+                            raise ValueError("mistimed physical critic branch receipt")
+                        receipt = dict(current)
+                    elif receipt is not None and current != receipt:
+                        raise ValueError("physical critic branch receipt changed after the fork")
+                    if trigger is not None and receipt is None and completed_steps == trigger.last_step + 1:
+                        reason = "trigger_missed"
+                        break
             else:
                 reason = "horizon"
         except (Exception, KeyboardInterrupt) as error:
@@ -606,6 +645,8 @@ def run_path_following_evaluation(
     output.mkdir(parents=True, exist_ok=True)
     aggregate: dict[str, Any] = {"format": "sttt_path_following_evaluation", "schema_version": 1,
                                  "complete": False, "requested_cases": len(cases), "runs": [], "evaluation_config": _plain(cfg)}
+    if program is not None:
+        aggregate.update(valid_pairs=0, missed_pairs=0)
     _publish(output / "summary.json", aggregate)
     origins: set[str] = set()
     pending: list[Path] = []
@@ -620,9 +661,20 @@ def run_path_following_evaluation(
         result = _run_episode(playback_cfg, mode=mode, condition=condition, seed=seed, duration_s=float(duration),
                               thresholds=thresholds, output=output / name, root=root, device=str(cfg.device), playback_deps=playback_deps,
                               return_horizon_steps=program["return_horizon_steps"] if program is not None else None)
-        if program is not None and result["complete"] and result["critic_branch"]["branch"] == "reduce_turn":
+        missed = result["stop_reason"] == "trigger_missed"
+        if program is not None and (result["complete"] or missed) and playback_cfg.path_following.critic_capture.branch == "reduce_turn":
+            first = aggregate["runs"][-1]
             try:
-                _validate_pair(aggregate["runs"][-1], result, origins)
+                if missed != (first["stop_reason"] == "trigger_missed"):
+                    raise ValueError("critic branches disagree on whether the measured trigger was reached")
+                if missed:
+                    for path in pending[-2:]:
+                        path.unlink(missing_ok=True)
+                    del pending[-2:]
+                    aggregate["missed_pairs"] += 1
+                else:
+                    _validate_pair(first, result, origins)
+                    aggregate["valid_pairs"] += 1
             except ValueError as error:
                 result.update(complete=False, tracking_success=False, stop_reason="error",
                               error={"type": type(error).__name__, "message": str(error)})
@@ -632,9 +684,10 @@ def run_path_following_evaluation(
             _publish(output / name / "summary.json", result)
         aggregate["runs"].append({"directory": name, **result})
         _publish(output / "summary.json", aggregate)
-        if result["stop_reason"] == "error" or (program is not None and not result["complete"]):
+        if result["stop_reason"] == "error" or (program is not None and not result["complete"] and not missed):
             break  # No automatic retry or parameter search after a failed case.
-    aggregate["complete"] = len(aggregate["runs"]) == len(cases) and all(run["complete"] for run in aggregate["runs"])
+    aggregate["complete"] = len(aggregate["runs"]) == len(cases) and all(
+        run["complete"] or run["stop_reason"] == "trigger_missed" for run in aggregate["runs"])
     for archive in pending:
         if aggregate["complete"]:
             archive.rename(archive.with_suffix(".pt"))

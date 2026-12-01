@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import numpy as np
 import torch
 
+from unilab.algos.torch.sttt.path_following.critic_capture import validate_trigger
 from unilab.algos.torch.sttt.path_following.reference import pose_identity
 from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory, PathState, ReferenceTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.pose_data import PoseRuntimeUpdate
@@ -149,7 +150,8 @@ class CriticEpisode:
     provenance: dict[str, Any]
 
 
-_OUTCOMES = {'recording_cut', 'terminated', 'timeout', 'done_unknown', 'localization_failure', 'runtime_error', 'reset'}
+_OUTCOMES = {'recording_cut', 'terminated', 'timeout', 'done_unknown', 'localization_failure', 'runtime_error', 'reset',
+             'trigger_missed'}
 _FORMAT = 'sttt_closed_loop_critic_episode_v1'
 
 
@@ -174,13 +176,19 @@ def _validate_program(program: Any) -> None:
     if (not isinstance(program, dict) or program.get('branch') not in ('continue_turn', 'reduce_turn')
             or type(program.get('decision_step')) is not int or program['decision_step'] < 0):
         raise ValueError('invalid critic capture_program branch or decision_step')
+    if 'trigger' in program:
+        validate_trigger(program['trigger'], program.get('approach_start_step'), program['decision_step'],
+                         program.get('near_line_m'), program.get('yaw_rate_rad_s'))
 
 
 def _validate_receipt(program: dict, receipt: Any) -> None:
+    trigger = program.get('trigger')
+    first, last = ((program['decision_step'], program['decision_step']) if trigger is None else
+                   (trigger['first_step'], trigger['last_step']))
     if (not isinstance(receipt, dict) or receipt.keys() != {'origin_id', 'branch', 'decision_transition_id'}
             or not _is_sha256(receipt['origin_id']) or receipt['branch'] != program['branch']
             or type(receipt['decision_transition_id']) is not int
-            or receipt['decision_transition_id'] != program['decision_step']):
+            or not first <= receipt['decision_transition_id'] <= last):
         raise ValueError('invalid critic_branch receipt for the immutable capture_program')
 
 
@@ -195,7 +203,9 @@ def _validate_source(raw: dict) -> None:
         if 'critic_branch' not in case:
             raise ValueError(f"critic capture ended before the fork ({raw['outcome']}): missing critic_branch receipt")
         _validate_receipt(case['capture_program'], case.pop('critic_branch'))
-    elif 'critic_branch' in case:
+    if raw['outcome'] == 'trigger_missed':
+        raise ValueError('missed critic trigger is not a trainable episode')
+    if 'critic_branch' in case:
         raise ValueError('critic_branch receipt requires a capture_program')
     if (case['task'] != 'G1WalkFlat' or case['sim_backend'] != 'mujoco'
             or case['behavior'] != 'frozen_checkpoint_planner_tracker' or case['action_frame'] != 'executed_env_input'
@@ -302,8 +312,10 @@ class CriticEpisodeWriter:
                                     outcome=outcome, **self.metadata), allow_nan=False))
             case = self.metadata['provenance']
             # Keep the original failure from act()/on_env_step(); loading this incomplete capture still fails.
+            if outcome == 'trigger_missed' and ('trigger' not in case.get('capture_program', {}) or 'critic_branch' in case):
+                raise ValueError('trigger_missed requires an unmatched dynamic critic trigger')
             if ('capture_program' in case and 'critic_branch' not in case
-                    and outcome not in ('runtime_error', 'localization_failure')):
+                    and outcome not in ('runtime_error', 'localization_failure', 'trigger_missed')):
                 raise ValueError(f'critic capture ended before the fork ({outcome}): missing critic_branch receipt')
         finally:
             self.archive.close()

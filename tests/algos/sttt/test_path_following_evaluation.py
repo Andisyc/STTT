@@ -328,7 +328,8 @@ def test_critic_capture_preflight_rejects_ambiguous_or_non_nominal_cases(tmp_pat
     assert not Path(cfg.output_dir).exists()
 
 
-def test_critic_capture_rejects_changed_physics_then_short_return_without_stepping(tmp_path):
+@pytest.mark.parametrize('windowed', [False, True])
+def test_critic_capture_rejects_changed_physics_then_short_return_without_stepping(tmp_path, windowed):
     from test_latent_world_model import parts
     from unilab.algos.torch.sttt.world_model.checkpoint import save_world_model
 
@@ -336,13 +337,16 @@ def test_critic_capture_rejects_changed_physics_then_short_return_without_steppi
     _, _, contract, model, _ = parts(tmp_path / 'inputs', case=case)
     wm = save_world_model(tmp_path / 'wm.pt', model, contract)
     program = _capture_program()
+    if windowed:
+        program['trigger'] = dict(first_step=3, last_step=6, scenario='right_slow',
+            lateral_band_m=[.04, .10], crossing_deadband_m=.01, slow_max_m_s=.2, fast_min_m_s=.4)
     program['source_command_bounds'] = {
         'policy_sha256': contract['source']['checkpoint_sha256'],
         'ranges': [[-1., 1.], [-1., 1.], [-1., 1.]],
     }
     cfg = OmegaConf.merge(base, {'world_model_checkpoint': str(wm), 'capture_critic_episodes': True,
         'planner_learning': OmegaConf.load(ROOT / 'conf/sttt/planner_wm_online.yaml'),
-        'duration_s': .14, 'source_overrides': ['env.domain_rand.randomize_gravity=true'],
+        'duration_s': .18 if windowed else .14, 'source_overrides': ['env.domain_rand.randomize_gravity=true'],
         'critic_capture': program})
     with pytest.raises(ValueError, match='nominal environment'):
         run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=case.deps)

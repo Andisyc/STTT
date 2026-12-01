@@ -77,6 +77,23 @@ def test_loader_rejects_handwritten_receipt(tmp_path, change):
         load_critic_episode(tmp_path / 'edited')
 
 
+@pytest.mark.parametrize('outside', [2, 7])
+def test_dynamic_receipt_uses_actual_tick_within_window(tmp_path, outside):
+    trigger = dict(first_step=3, last_step=6, scenario='left_slow', lateral_band_m=[.03, .1],
+                   crossing_deadband_m=.01, slow_max_m_s=.1, fast_min_m_s=.2)
+    recording = writer(tmp_path / 'real', capture_program=dict(PROGRAM, trigger=trigger))
+    recording.set_branch_receipt(ORIGIN, 'continue_turn', 6)
+    recording.finish('recording_cut')
+    assert load_critic_episode(tmp_path / 'real').provenance['critic_branch']['decision_transition_id'] == 6
+    with ZipFile(tmp_path / 'real') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    manifest['provenance']['critic_branch']['decision_transition_id'] = outside
+    with ZipFile(tmp_path / 'edited', 'w') as archive:
+        archive.writestr('manifest.json', json.dumps(manifest))
+    with pytest.raises(ValueError, match='critic_branch'):
+        load_critic_episode(tmp_path / 'edited')
+
+
 @pytest.mark.parametrize('outcome', ['recording_cut', 'terminated', 'runtime_error', 'localization_failure'])
 def test_fork_not_reached_preserves_original_outcome_and_never_loads(tmp_path, outcome):
     path = tmp_path / 'incomplete'

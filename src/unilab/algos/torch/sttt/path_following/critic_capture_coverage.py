@@ -66,7 +66,8 @@ def inspect_fork(episode, samples, task, ranking, *, candidates=False):
     if trajectory['kind'] != 'straight' or any(e['active'] for e in provenance['payload_events']):
         raise ValueError('supplement requires nominal straight-line captures')
     case = {k: trajectory[k] for k in ('initial_lateral_m', 'initial_heading_rad')}
-    case.update({k: program[k] for k in ('approach_start_step', 'decision_step', 'yaw_rate_rad_s')})
+    case.update(yaw_rate_rad_s=program['yaw_rate_rad_s'], approach_start_step=program['approach_start_step'],
+                decision_step=decision)
     record: dict[str, Any] = dict(settled_window_steps=samples.transition_ids[samples.outcome == SETTLED].tolist(),
                                   decision_step=decision, approach=None, result=None)
     for run in _fragments(episode, round(dt * 1e9)):

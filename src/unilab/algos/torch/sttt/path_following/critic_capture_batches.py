@@ -73,8 +73,30 @@ def _validate_base(base: dict, cases: Mapping[str, dict], horizon: int) -> None:
             raise ValueError('capture command exceeds the original source_command_bounds')
 
 
+SUPPLEMENT_DIR = 'supplement_v2'
+
+
+def measured_fork_batch(config: dict, scenario: str, criteria: Mapping, ctrl_dt: float, output: Path) -> dict:
+    """Bind the preregistered state strata to one fixed-seed batch, without changing the intervention."""
+    batch = deepcopy(config)
+    program = batch['critic_capture']
+    case, = program['cases']
+    # Half a second either side of the exemplar, clipped so at least one approach command precedes the fork.
+    radius = max(1, round(.5 / ctrl_dt))
+    step = case['decision_step']
+    trigger = {k: criteria[k] for k in ('lateral_band_m', 'crossing_deadband_m', 'slow_max_m_s', 'fast_min_m_s')}
+    program['trigger'] = dict(trigger, scenario=scenario,
+                              first_step=max(case['approach_start_step'] + 1, step - radius),
+                              last_step=step + radius)
+    _capture_variants(program)
+    batch['output_dir'] = str(output)
+    required = program['trigger']['last_step'] + program['return_horizon_steps'] + 1
+    batch['duration_s'] = max(batch['duration_s'], required * ctrl_dt)
+    return batch
+
+
 def make_capture_batches(base_cfg: dict, cases: Mapping[str, dict], used_seeds: Iterable[int],
-                         split_root: str | Path, ctrl_dt: float, horizon: int) -> dict[str, dict]:
+                         split_root: str | Path, ctrl_dt: float, horizon: int, *, criteria: Mapping) -> dict[str, dict]:
     """Return eight independent evaluator configs; relative asset paths retain repo-root semantics.
 
     ``used_seeds`` is the union of all previous train and validation seeds. Scenario names
@@ -100,13 +122,9 @@ def make_capture_batches(base_cfg: dict, cases: Mapping[str, dict], used_seeds: 
     batches = {}
     for split in ('train', 'validation'):
         for name in _SCENARIOS:
-            case = cases[name]
-            cfg = deepcopy(base_cfg)
-            cfg['output_dir'] = str(Path(split_root) / split / 'supplement_v1' / name)
-            cfg['seeds'] = [next(fresh), next(fresh)]
-            cfg['critic_capture']['cases'] = [deepcopy(case)]
-            required_ticks = case['decision_step'] + horizon + 1  # The last cost needs its real successor query.
-            if required_ticks > ticks:
-                cfg['duration_s'] = required_ticks * ctrl_dt
-            batches[f'{split}/{name}'] = cfg
+            # Configs are copied by measured_fork_batch; nothing in the old plan is overwritten.
+            cfg = {**base_cfg, 'seeds': [next(fresh), next(fresh)],
+                   'critic_capture': dict(base_cfg['critic_capture'], cases=[cases[name]])}
+            batches[f'{split}/{name}'] = measured_fork_batch(
+                cfg, name, criteria, ctrl_dt, Path(split_root) / split / SUPPLEMENT_DIR / name)
     return batches

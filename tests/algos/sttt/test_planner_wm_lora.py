@@ -399,7 +399,8 @@ def test_matched_evaluation_records_frozen_identification_and_dual_update_modes(
     assert all(env.closed and not env.autoreset for env in case.environments)
 
 
-def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_actions(tmp_path):
+@pytest.mark.parametrize("schedule", ["fixed", "miss_then_hit", "split_replay"])
+def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_actions(tmp_path, schedule):
     """Full evaluator/session/archive on analytical I/O. The score path never follows the command."""
     from types import SimpleNamespace
 
@@ -415,6 +416,12 @@ def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_acti
 
     def create_env(*args, **kwargs):
         env = factory(*args, **kwargs)
+        # Make the first replay pair move away from the line, or just its first
+        # branch to model a nondeterministic replay. Later sessions move inward.
+        outward_runs = {"fixed": 0, "miss_then_hit": 2, "split_replay": 1}[schedule]
+        if len(case.wrappers) < outward_runs:
+            position = env.get_base_pos
+            env.get_base_pos = lambda: position() * [1., -1., 1.]
         env.capture_rollout_snapshot = lambda: SimpleNamespace(backend_state={
             "physics_state": env.get_base_pos().copy(),
         })
@@ -435,16 +442,49 @@ def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_acti
                        "yaw_rate_rad_s": .35, "approach_start_step": 1, "decision_step": fork}],
         },
     })
+    if schedule != "fixed":
+        cfg.seeds = [17, 18]
+        # y=-.08+.003*tick enters this right-side band at tick 7, the last
+        # permissible decision (not the nominal fork at 4).
+        OmegaConf.update(cfg, "critic_capture.trigger", {
+            "first_step": 3, "last_step": 7, "scenario": "right_slow",
+            "lateral_band_m": [.058, .060], "crossing_deadband_m": .01,
+            "slow_max_m_s": .2, "fast_min_m_s": .4,
+        }, force_add=True)
+        fork = 7
     result = run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=case.deps)
+    root = Path(cfg.output_dir)
+    assert not list(root.rglob("*.pending"))
+    if schedule == "split_replay":
+        assert not result["complete"] and len(result["runs"]) == 2
+        assert result["runs"][0]["stop_reason"] == "trigger_missed"
+        assert "disagree" in result["runs"][1]["error"]["message"]
+        assert not list(root.rglob("episode.pt"))
+        return
     assert result["complete"], result
-    episodes = [load_critic_episode(Path(cfg.output_dir) / run["directory"] / "episode.pt")
-                for run in result["runs"]]
-    assert len(episodes) == len(case.wrappers) == 2
+    valid_runs = result["runs"]
+    if schedule == "miss_then_hit":
+        assert [r["seed"] for r in valid_runs] == [17, 17, 18, 18]
+        assert result["missed_pairs"] == result["valid_pairs"] == 1
+        for run in valid_runs[:2]:
+            assert run["stop_reason"] == "trigger_missed" and run["completed_steps"] == 8
+            assert not (run["tracking_success"] or run["horizon_reached"] or run["complete"])
+            assert not (root / run["directory"] / "episode.pt").exists()
+        valid_runs = valid_runs[2:]
+    episodes = [load_critic_episode(root / run["directory"] / "episode.pt") for run in valid_runs]
+    if schedule == "miss_then_hit":
+        from unilab.algos.torch.sttt.path_following.evaluation import _capture_evidence
+        runtime = OmegaConf.create({"decision_step": 4, "branch": "continue_turn", "trigger": cfg.critic_capture.trigger})
+        runtime.trigger.scenario = "right_fast"
+        with pytest.raises(ValueError, match="archived pre-action measurements"):
+            _capture_evidence(root / valid_runs[0]["directory"] / "episode.pt", runtime,
+                              episodes[0].provenance["critic_branch"], 2)
+    assert len(episodes) == 2 and len(case.wrappers) == len(result["runs"])
     receipts = [ep.provenance["critic_branch"] for ep in episodes]
     assert {r["branch"] for r in receipts} == {"continue_turn", "reduce_turn"}
     assert receipts[0]["origin_id"] == receipts[1]["origin_id"]
     decisions = []
-    for ep, receipt, wrapper in zip(episodes, receipts, case.wrappers):
+    for ep, receipt, wrapper in zip(episodes, receipts, case.wrappers[-2:]):
         assert receipt["decision_transition_id"] == fork
         rows = {row.transition_id: row for row in ep.samples}
         decision = rows[fork]

@@ -12,7 +12,7 @@ import torch
 from omegaconf import OmegaConf
 
 from unilab.algos.torch.sttt.odometry_runtime import create_pose_runtime
-from unilab.algos.torch.sttt.path_following.critic_capture import CriticCaptureProgram
+from unilab.algos.torch.sttt.path_following.critic_capture import CriticCaptureProgram, ForkLatch
 from unilab.algos.torch.sttt.path_following.critic_data import AlignedCriticData, CriticEpisodeWriter, RealCriticSample
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.latent_runtime import _ReceivingPoses, _canonical, _digest
@@ -182,6 +182,8 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
                           behavior="frozen_checkpoint_planner_tracker", action_frame="executed_env_input")
         if capture is not None:
             provenance["capture_program"] = asdict(capture)
+            if capture.trigger is None:
+                del provenance["capture_program"]["trigger"]  # Preserve legacy split identity.
     runtime = PlannerRuntimeConfig(pose=pose, **counts, critic_episode_path=episode_path,
                                   wm_checkpoint_sha256=wm_digest, capture_provenance=provenance, critic_capture=capture)
     return PlannerRuntimeSetup(loaded, learning, runtime, resume, save, pretrained)
@@ -205,6 +207,8 @@ class PlannerPathFollowingController(PathFollowingController):
         self.last_pose_update = None
         parameter = next(updater.model.parameters())
         self.critic_branch_receipt: dict[str, Any] | None = None
+        trigger = None if config.critic_capture is None else config.critic_capture.trigger
+        self._fork_latch = None if trigger is None else ForkLatch(trigger, updater.ctrl_dt)
         self._capture_bounds = (None if config.critic_capture is None else
                                 parameter.new_tensor(config.critic_capture.source_command_bounds.ranges))
         self.reference_geometry = ReferenceTrajectory.generate(updater.config.trajectory,
@@ -262,8 +266,12 @@ class PlannerPathFollowingController(PathFollowingController):
             _, velocity = self.reference_geometry.local_segment(progress, 1, self.updater.ctrl_dt)
             template = torch.as_tensor(command, device=velocity.device, dtype=velocity.dtype)
             nominal = torch.cat((velocity[:, 0], template[:, 3:]), -1)
-            if self.config.critic_capture is not None:
-                self.config.critic_capture.apply(self._steps, nominal, self._capture_bounds)
+            capture = self.config.critic_capture
+            if capture is not None:
+                latch = self._fork_latch
+                if latch is not None:
+                    latch.observe(self._steps, self._start, self.poses.clock, self.last_pose_update, measured)
+                capture.apply(self._steps, nominal, self._capture_bounds, hit=None if latch is None else latch.hit)
             return nominal
 
     def _receive_poses(self, update: Any, now_ns: int) -> None:
@@ -294,10 +302,11 @@ class PlannerPathFollowingController(PathFollowingController):
                 if row is not None:
                     self._accept_critic_sample(row)
                 capture = self.config.critic_capture
-                if capture is not None and self._steps == capture.decision_step:
+                if capture is not None and self._steps == (capture.decision_step if self._fork_latch is None
+                                                           else self._fork_latch.hit):
                     origin_id = capture.origin_id(env=self.env, start_ns=self._start.timestamp_ns,
                         now_ns=clock.timestamp_ns, ctrl_dt=self.updater.ctrl_dt, update=self.last_pose_update,
-                        measured=self.collector.reference, query=self._critic_data.queries[self._steps][1])
+                        measured=self.collector.reference, query=self._critic_data.queries[self._steps][1], step=self._steps)
                     self._critic_writer.set_branch_receipt(origin_id, capture.branch, self._steps)
                     self.critic_branch_receipt = dict(origin_id=origin_id, branch=capture.branch,
                                                       decision_transition_id=self._steps)
@@ -365,6 +374,9 @@ class PlannerPathFollowingController(PathFollowingController):
                 update = self.last_pose_update
                 outcome = ("localization_failure" if self.collector.halted or update is not None and
                            (update.invalidated or update.status == "lost") else "runtime_error")
+            elif (default == outcome == "recording_cut" and self._fork_latch is not None
+                  and self._fork_latch.hit is None and self._steps >= self._fork_latch.trigger['last_step'] + 1):
+                outcome = "trigger_missed"
             writer.finish(default if outcome == "recording_cut" else outcome)
             self._capture_outcome = "recording_cut"
 
@@ -378,6 +390,8 @@ class PlannerPathFollowingController(PathFollowingController):
         self._critic_samples.clear()
         self._critic_alignment = None
         self.critic_branch_receipt = None
+        if self._fork_latch is not None:
+            self._fork_latch.reset()
         self.ego_history.clear()
         self.last_pose_update = None
         self.updater.discard_pending()
