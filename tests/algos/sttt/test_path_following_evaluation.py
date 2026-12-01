@@ -14,7 +14,9 @@ from omegaconf import DictConfig, OmegaConf
 
 from test_path_following_runtime import ROOT, SyntheticEnv, SyntheticWrapper, runtime_case
 from unilab.algos.torch.distill.fada.checkpoint import LoadedOfficialFADAStudentPolicy
-from unilab.algos.torch.sttt.path_following.evaluation import run_path_following_evaluation
+from unilab.algos.torch.sttt.path_following.evaluation import (
+    _capture_evidence, _validate_pair, run_path_following_evaluation,
+)
 from unilab.algos.torch.sttt.path_following.evaluation_metrics import PathFollowingMetrics, PathFollowingThresholds
 from unilab.algos.torch.sttt.pose_data import AlignedPoseInterval, PoseRuntimeUpdate, TimedPelvisPose
 from unilab.base.backend.sensors import SensorClock
@@ -291,3 +293,94 @@ def test_evaluation_truth_does_not_replace_estimator_errors_and_repeated_pose_is
     assert run['runtime']['paired_control_fraction'] == pytest.approx(0.9)
     assert run['runtime']['unique_max_age_s'] == pytest.approx(0.02)
     assert sum(record['new_measurement'] for record in records) == 5
+
+
+def _capture_program():
+    return {'near_line_m': .15, 'return_horizon_steps': 3, 'cases': [
+        {'initial_lateral_m': -.1, 'initial_heading_rad': 0., 'yaw_rate_rad_s': .2,
+         'approach_start_step': 1, 'decision_step': 4}]}
+
+
+@pytest.mark.parametrize('change,match', [
+    ({'capture_critic_episodes': False}, 'clean frozen'),
+    ({'modes': ['planner_wm_only']}, 'clean frozen'),
+    ({'conditions': ['delayed_payload']}, 'clean frozen'),
+    ({'pose_source': 'cuvslam'}, 'simulation truth'),
+    ({'critic_capture': {'cases': []}}, 'nonempty'),
+    ({'critic_capture': {'cases': None}}, 'nonempty'),
+    ({'critic_capture': {'cases': _capture_program()['cases'] * 2}}, 'unique'),
+    ({'critic_capture': {'cases': [{'decision_step': 3}]}}, 'requires exactly'),
+    ({'critic_capture': {'cases': [dict(_capture_program()['cases'][0], branch='continue_turn')]}}, 'requires exactly'),
+    ({'critic_capture': {'cases': [dict(_capture_program()['cases'][0], decision_step=1)]}}, 'before the decision'),
+    ({'critic_capture': {'cases': [dict(_capture_program()['cases'][0], yaw_rate_rad_s=0.)]}}, 'signed yaw'),
+    ({'critic_capture': {'near_line_m': float('nan')}}, 'positive and finite'),
+    ({'critic_capture': {'return_horizon_steps': True}}, 'positive integer'),
+    ({'critic_capture': {'unexpected_key': True}}, 'requires cases'),
+])
+def test_critic_capture_preflight_rejects_ambiguous_or_non_nominal_cases(tmp_path, change, match):
+    cfg = OmegaConf.merge(OmegaConf.load(ROOT / 'conf/sttt/path_following_evaluate.yaml'), {
+        'modes': ['planner_wm_frozen'], 'conditions': ['clean'], 'pose_source': 'simulation', 'seeds': [3],
+        'duration_s': 1., 'thresholds': vars(thresholds()), 'output_dir': str(tmp_path / 'result'),
+        'capture_critic_episodes': True, 'critic_capture': _capture_program(),
+    }, change)
+    with pytest.raises(ValueError, match=match):
+        run_path_following_evaluation(cfg, root_dir=ROOT)
+    assert not Path(cfg.output_dir).exists()
+
+
+def test_critic_capture_rejects_changed_physics_then_short_return_without_stepping(tmp_path):
+    from test_latent_world_model import parts
+    from unilab.algos.torch.sttt.world_model.checkpoint import save_world_model
+
+    case, base, _ = evaluation_case(tmp_path, modes=('planner_wm_frozen',))
+    _, _, contract, model, _ = parts(tmp_path / 'inputs', case=case)
+    wm = save_world_model(tmp_path / 'wm.pt', model, contract)
+    program = _capture_program()
+    program['source_command_bounds'] = {
+        'policy_sha256': contract['source']['checkpoint_sha256'],
+        'ranges': [[-1., 1.], [-1., 1.], [-1., 1.]],
+    }
+    cfg = OmegaConf.merge(base, {'world_model_checkpoint': str(wm), 'capture_critic_episodes': True,
+        'planner_learning': OmegaConf.load(ROOT / 'conf/sttt/planner_wm_online.yaml'),
+        'duration_s': .14, 'source_overrides': ['env.domain_rand.randomize_gravity=true'],
+        'critic_capture': program})
+    with pytest.raises(ValueError, match='nominal environment'):
+        run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=case.deps)
+    assert not case.environments and not Path(cfg.output_dir).exists()
+    cfg.source_overrides = []
+    result = run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=case.deps)
+    assert not result['complete'] and result['requested_cases'] == 2 and len(result['runs']) == 1
+    failed = result['runs'][0]
+    assert failed['completed_steps'] == 0 and 'real successor' in failed['error']['message']
+    assert case.environments[0].closed and not list(Path(cfg.output_dir).rglob('episode.*'))
+
+
+@pytest.mark.parametrize('receipt', [
+    None, {'branch': 'continue_turn', 'decision_transition_id': 4, 'origin_id': 'not-a-state'},
+    {'branch': 'reduce_turn', 'decision_transition_id': 4, 'origin_id': '1' * 64},
+    {'branch': 'continue_turn', 'decision_transition_id': 3, 'origin_id': '1' * 64},
+])
+def test_critic_capture_rejects_missing_malformed_or_mistimed_receipt(tmp_path, receipt):
+    runtime = OmegaConf.create({'decision_step': 4, 'branch': 'continue_turn'})
+    with pytest.raises(ValueError, match='physical critic branch receipt'):
+        _capture_evidence(tmp_path / 'missing.pt', runtime, receipt, 3)
+
+
+def test_critic_branch_pair_requires_one_new_origin_and_distinct_executed_actions():
+    origin = 'a' * 64
+    first = {'critic_branch': dict(branch='continue_turn', origin_id=origin, decision_transition_id=3),
+             'decision_env_action': [0.] * 29}
+    second = deepcopy(first)
+    second['critic_branch']['branch'] = 'reduce_turn'
+    seen = set()
+    with pytest.raises(ValueError, match='same physical ENV action'):
+        _validate_pair(first, second, seen)
+    second['decision_env_action'][2] = .2
+    second['critic_branch']['origin_id'] = 'b' * 64
+    with pytest.raises(ValueError, match='predecision origin'):
+        _validate_pair(first, second, seen)
+    assert not seen
+    second['critic_branch']['origin_id'] = origin
+    _validate_pair(first, second, seen)
+    with pytest.raises(ValueError, match='repeated a physical origin'):
+        _validate_pair(first, second, seen)

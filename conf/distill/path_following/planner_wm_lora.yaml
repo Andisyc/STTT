@@ -3,6 +3,7 @@ mode: planner_wm_lora
 checkpoint_path: null
 critic_checkpoint_path: null
 critic_episode_path: null
+critic_capture: null  # Optional frozen, simulation-only command fork; requires critic_episode_path.
 learning_config_path: conf/sttt/planner_wm_online.yaml
 learning: {}
 resume_checkpoint_path: null

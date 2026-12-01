@@ -1,8 +1,10 @@
 """Exercise the existing policy/session hooks with analytical sensor I/O, not robot dynamics."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 import hashlib
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,8 +12,9 @@ import torch
 from omegaconf import OmegaConf
 
 from test_latent_world_model import parts
-from test_path_following_runtime import DelayedPoses, ROOT, create_session
+from test_path_following_runtime import DelayedPoses, ROOT, SyntheticEnv, create_session
 from test_planner_wm_lora import legacy_parts, one_thread as one_thread
+from unilab.algos.torch.sttt.path_following.critic_capture import CriticCaptureProgram
 from unilab.algos.torch.sttt.path_following.critic_data import load_critic_episode
 from unilab.algos.torch.sttt.world_model.checkpoint import save_world_model
 
@@ -115,3 +118,137 @@ def test_terminal_and_reset_never_form_a_cross_episode_pair(tmp_path):
     assert a.transition_id == b.transition_id == a.start_ns == b.start_ns == 0
     assert b.sequence_id > a.sequence_id and b.tracking_epoch > a.tracking_epoch
     assert not a.current.ego_valid.any() and not b.current.ego_valid.any()
+
+
+class _MeasuredApproach(SyntheticEnv):
+    """Analytical physical I/O only. State includes height even though the policy does not see it."""
+
+    def __init__(self, override, height):
+        super().__init__(override)
+        self.height = height
+
+    def get_base_pos(self):
+        return np.array([[.01 * self.tick, .003 * self.tick, self.height]], dtype=np.float64)
+
+    def capture_rollout_snapshot(self):
+        state = np.concatenate((self.get_base_pos(), self.get_base_quat(), self.get_base_ang_vel(),
+                                self.get_dof_pos(), self.get_dof_vel()), axis=1)
+        return SimpleNamespace(backend_state={'physics_state': state})
+
+
+@pytest.fixture
+def branch_session(tmp_path):
+    case, _, contract, model, _ = parts(tmp_path / 'inputs')
+    wm = save_world_model(tmp_path / 'wm.pt', model, contract, training_state={})
+    digest = contract['source']['checkpoint_sha256']
+    loader = case.deps['load_fada_policy']
+    # A clean playback session owns its own policy (including the zero-start adapter modules).
+    case.deps['load_fada_policy'] = lambda *a, **kw: deepcopy(loader(*a, **kw))
+    case.cfg.env.commands.vel_limit = [[.4, 0., 0.], [.4, 0., 0.]]  # sampling, NOT policy support
+
+    def create(name, branch, *, lateral=-.02, near=.015, yaw=.5, height=.8, delay=0, delayed_ego=False):
+        node = OmegaConf.load(ROOT / 'conf/distill/path_following/planner_wm_lora.yaml')
+        node.checkpoint_path = str(wm)
+        archive = tmp_path / f'{name}.pt'
+        node.critic_episode_path = str(archive)
+        node.pose.odometry_source = 'simulation'
+        node.learning = {'online': {'adapt_world_model': False, 'adapt_planner': False,
+                                    'trajectory': {'initial_lateral_m': lateral}}}
+        node.critic_capture = dict(branch=branch, yaw_rate_rad_s=yaw, approach_start_step=1,
+            decision_step=3, near_line_m=near, source_command_bounds=dict(policy_sha256=digest,
+            ranges=[[-.6, 1.], [-.4, .4], [-.8, .8]]))
+        case.cfg.path_following = node
+        case.cfg.online_adaptation.enabled = False
+        case.deps['create_env'] = lambda *_, env_cfg_override, **__: _MeasuredApproach(env_cfg_override, height)
+        poses = _DelayedReceipts if delayed_ego else DelayedPoses
+        case.deps['create_pose_runtime'] = lambda env, config: poses(env, config, delay=delay)
+        session = create_session(case)
+        session.set_autoreset(False)
+        return session, archive
+    return create
+
+
+def test_physical_fork_changes_one_planner_command_and_executed_env_action(branch_session):
+    def execute(name, branch, **conditions):
+        session, archive = branch_session(name, branch, **conditions)
+        actual = []
+        try:
+            for step in range(6):
+                if step <= 3:
+                    assert session.controller.critic_branch_receipt is None
+                session.step_once()
+                actual.append(torch.as_tensor(session.env.state.info['current_actions']).float().clone())
+            receipt = session.controller.critic_branch_receipt
+        finally:
+            session.close()
+        episode = load_critic_episode(archive)
+        assert receipt == episode.provenance['critic_branch']
+        assert receipt['decision_transition_id'] == 3 and receipt['branch'] == branch
+        program = episode.provenance['capture_program']
+        assert program['branch'] == branch and program['source_command_bounds']['policy_sha256'] == episode.policy_checkpoint_sha256
+        assert program['source_command_bounds']['ranges'][2] == [-.8, .8]
+        assert episode.wm_updates == episode.planner_updates == 0
+        for row in episode.samples:
+            torch.testing.assert_close(row.env_action, actual[row.transition_id], atol=0, rtol=0)
+        return receipt['origin_id'], episode
+
+    origin, continuing = execute('continuing', 'continue_turn')
+    same, reducing = execute('reducing', 'reduce_turn')
+    assert same == origin and reducing.episode_id != continuing.episode_id
+    assert [r.transition_id for r in continuing.samples] == [0, 1, 2, 3, 4]
+    for i, (a, b) in enumerate(zip(continuing.samples, reducing.samples, strict=True)):
+        assert a.current.command[0, 2].item() == (0.5 if i in (1, 2, 3) else 0.)
+        assert b.current.command[0, 2].item() == (0.5 if i in (1, 2) else 0.)
+        if i == 3:
+            assert (a.start_ns, a.end_ns) == (60_000_000, 80_000_000)
+            assert a.path.errors()[0, 0].item() == pytest.approx(-.011, abs=1e-6)
+            torch.testing.assert_close(a.current.command[:, 3:], b.current.command[:, 3:], atol=0, rtol=0)
+            assert not torch.equal(a.env_action, b.env_action)
+        else:
+            torch.testing.assert_close(a.current.command, b.current.command, atol=0, rtol=0)
+        if i < 3:
+            torch.testing.assert_close(a.env_action, b.env_action, atol=0, rtol=0)
+    # Neither same seed nor matching policy inputs or physical pose alone establishes a common fork.
+    other_native, _ = execute('height', 'continue_turn', height=np.nextafter(.8, 1.))
+    other_history, _ = execute('late_ego', 'continue_turn', delayed_ego=True)
+    assert len({origin, other_native, other_history}) == 3
+
+
+@pytest.mark.parametrize('conditions', [
+    {'lateral': .001, 'yaw': -.5},  # near but receding
+    {'lateral': -.008},              # crossed between the two poses
+    {'near': .005},                  # approaching but still too far
+    {'yaw': -.5},                    # yaw command points away
+    {'delay': 1},                    # aligned poses too old for this action
+])
+def test_invalid_measured_approach_fails_before_fork_action(branch_session, conditions):
+    session, _ = branch_session('rejected', 'continue_turn', **conditions)
+    try:
+        for _ in range(3):
+            session.step_once()
+        with pytest.raises(ValueError, match='critic fork'):
+            session.step_once()
+        assert session.env.tick == 3
+        assert session.controller.critic_branch_receipt is None
+    finally:
+        session.close()
+
+
+def test_capture_uses_only_bound_source_ranges():
+    digest = 'c' * 64
+    spec = dict(branch='reduce_turn', yaw_rate_rad_s=.5, approach_start_step=0, decision_step=2, near_line_m=.1)
+    embedded = {'source_profile': {'environment_config': {'commands': {'vel_limit': [[0., -.4, -.6], [.8, .4, .6]]}}}}
+
+    def prepare(profile, **overrides):
+        return CriticCaptureProgram.prepare({**spec, **overrides}, source_profile=profile, policy_digest=digest,
+                                            command_dim=3, nominal_speed=.4)
+
+    assert prepare(embedded).source_command_bounds.ranges == ((0., .8), (-.4, .4), (-.6, .6))
+    with pytest.raises(ValueError, match='no source command bounds'):
+        prepare({})
+    with pytest.raises(ValueError, match='policy SHA256'):
+        prepare({}, source_command_bounds=dict(policy_sha256='a' * 64, ranges=[[0., .8], [-.4, .4], [-.6, .6]]))
+    with pytest.raises(ValueError, match='widen'):
+        prepare(embedded, source_command_bounds=dict(policy_sha256=digest, ranges=[[0., .8], [-.4, .4], [-.7, .6]]))
+    with pytest.raises(ValueError, match='exceeds'):
+        prepare(embedded, yaw_rate_rad_s=.7)

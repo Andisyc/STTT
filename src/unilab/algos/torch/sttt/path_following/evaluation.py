@@ -18,6 +18,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from unilab.algos.torch.sttt.geometry import quat_to_mat
 from unilab.algos.torch.sttt.path_following.contract import _integer
+from unilab.algos.torch.sttt.path_following.critic_data import load_critic_episode
 from unilab.algos.torch.sttt.path_following.evaluation_metrics import PathFollowingMetrics, PathFollowingThresholds
 from unilab.algos.torch.sttt.path_following.horizon_scoring import score_horizon_prefixes
 from unilab.algos.torch.sttt.path_following.reference import FixedStraightPath
@@ -36,6 +37,9 @@ _HEADER = (
     "ey_m", "epsi_rad", "forward_position_m", "payload_active", "payload_attached_this_step",
     "payload_event_start_ns", "payload_added_mass_kg",
 )
+_BRANCHES = ("continue_turn", "reduce_turn")
+_APPROACH = ("yaw_rate_rad_s", "approach_start_step", "decision_step")
+_GEOMETRY = ("initial_lateral_m", "initial_heading_rad")
 
 
 def _plain(value: Any) -> Any:
@@ -171,10 +175,82 @@ class _RuntimeEvidence:
         return result
 
 
+def _capture_variants(program: Any) -> list[tuple[str, dict, dict | None]]:
+    if program is None:
+        return [("", {}, None)]
+    if (not isinstance(program, dict) or set(program) - {"source_command_bounds"} !=
+            {"cases", "near_line_m", "return_horizon_steps"}):
+        raise ValueError("critic_capture requires cases, near_line_m and return_horizon_steps")
+    cases, radius, horizon = program["cases"], program["near_line_m"], program["return_horizon_steps"]
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("critic_capture.cases must be a nonempty list")
+    if type(radius) not in (int, float) or not math.isfinite(radius) or radius <= 0:
+        raise ValueError("critic_capture.near_line_m must be positive and finite")
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("critic_capture.return_horizon_steps must be a positive integer")
+    variants = []
+    seen = set()
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict) or set(case) != set(_APPROACH + _GEOMETRY):
+            raise ValueError(f"critic_capture case {index} requires exactly {_APPROACH + _GEOMETRY}")
+        if any(type(case[k]) not in (int, float) or not math.isfinite(case[k]) for k in ("yaw_rate_rad_s", *_GEOMETRY)):
+            raise ValueError("critic_capture case yaw and initial geometry must be finite")
+        if not case["yaw_rate_rad_s"] or _integer(case["approach_start_step"], "approach_start_step") >= _integer(case["decision_step"], "decision_step"):
+            raise ValueError("critic_capture requires nonzero signed yaw and an approach before the decision")
+        identity = tuple(case[k] for k in _APPROACH + _GEOMETRY)
+        if identity in seen:
+            raise ValueError("critic_capture cases must be unique")
+        seen.add(identity)
+        shared = {k: case[k] for k in _APPROACH}
+        if "source_command_bounds" in program:
+            shared["source_command_bounds"] = program["source_command_bounds"]
+        geometry = {k: case[k] for k in _GEOMETRY}
+        for branch in _BRANCHES:
+            variants.append((f"__case_{index}__{branch}", geometry, dict(shared, branch=branch, near_line_m=radius)))
+    return variants
+
+
+def _capture_evidence(path: Path, runtime: DictConfig, receipt: Any, horizon: int) -> dict:
+    """Use only rows sealed by the actual session, not the injected command or expected origin."""
+    decision = runtime.decision_step
+    if (not isinstance(receipt, dict) or set(receipt) != {"branch", "decision_transition_id", "origin_id"}
+            or receipt["branch"] != runtime.branch or type(receipt["decision_transition_id"]) is not int
+            or receipt["decision_transition_id"] != decision or not isinstance(receipt["origin_id"], str)
+            or len(receipt["origin_id"]) != 64 or any(c not in "0123456789abcdef" for c in receipt["origin_id"])):
+        raise ValueError("missing or invalid physical critic branch receipt")
+    episode = load_critic_episode(path)
+    if episode.provenance.get("critic_branch") != receipt or episode.outcome != "recording_cut":
+        raise ValueError("archived critic branch receipt or recording outcome differs from the session")
+    if any(event["active"] for event in episode.provenance["payload_events"]):
+        raise ValueError("critic branch capture observed an active payload")
+    # Each archived interval already has a real successor query. Require a full contiguous return.
+    rows = [r for r in episode.samples if decision <= r.transition_id < decision + horizon]
+    dt_ns = round(episode.provenance["ctrl_dt"] * 1e9)
+    if (len(rows) != horizon or any(r.transition_id != decision + i or abs(r.end_ns - r.start_ns - dt_ns) > 1
+                                    or i and r.start_ns != rows[i - 1].end_ns for i, r in enumerate(rows))):
+        raise ValueError("critic fork lacks a contiguous measured return and real successor")
+    action = rows[0].env_action
+    if action.shape != (1, 29) or not torch.isfinite(action).all():
+        raise ValueError("invalid physical ENV action at the critic fork")
+    return {"critic_branch": receipt, "decision_env_action": action[0].tolist()}
+
+
+def _validate_pair(first: dict, second: dict, origins: set[str]) -> None:
+    a, b = first["critic_branch"], second["critic_branch"]
+    if ((a["branch"], b["branch"]) != _BRANCHES or a["decision_transition_id"] != b["decision_transition_id"]
+            or a["origin_id"] != b["origin_id"]):
+        raise ValueError("critic branches do not share one measured predecision origin")
+    if first["decision_env_action"] == second["decision_env_action"]:
+        raise ValueError("critic branches executed the same physical ENV action")
+    if a["origin_id"] in origins:
+        raise ValueError("critic capture repeated a physical origin across scenarios or seeds")
+    origins.add(a["origin_id"])
+
+
 def _run_episode(
     playback_cfg: DictConfig, *, mode: str, condition: str, seed: int, duration_s: float,
     thresholds: PathFollowingThresholds, output: Path, root: Path, device: str,
-    playback_deps: Mapping[str, Any] | None,
+    playback_deps: Mapping[str, Any] | None, return_horizon_steps: int | None = None,
 ) -> dict[str, Any]:
     output.mkdir()
     source: dict[str, Any] = {
@@ -204,6 +280,8 @@ def _run_episode(
     previous_progress: float | None = None
     attach_time_ns: int | None = None
     completed_steps = 0
+    receipt = None
+    fork_step = playback_cfg.path_following.critic_capture.decision_step if return_horizon_steps is not None else None
     reason, failure, close_failure = "error", None, None
     evidence = None
     with (output / "trajectory.csv").open("w", newline="", buffering=1) as trajectory, (output / "runtime.jsonl").open("w", buffering=1) as runtime_file:
@@ -285,6 +363,8 @@ def _run_episode(
             steps = round(duration_s / dt)
             if not math.isfinite(dt) or dt <= 0 or steps < 1 or not math.isclose(steps * dt, duration_s, rel_tol=0, abs_tol=1e-9):
                 raise ValueError("evaluation duration must be a positive integer number of actual control periods")
+            if fork_step is not None and steps < fork_step + return_horizon_steps + 1:
+                raise ValueError("duration must leave a complete critic return and real successor after the fork")
             if resolved is None:
                 raise ValueError("evaluation requires the actual resolved policy checkpoint")
             source["actual_policy"] = _file_identity(resolved)
@@ -302,6 +382,8 @@ def _run_episode(
                 start_ns = previous_timestamp
                 session.step_once()
                 completed_steps += 1
+                if fork_step is not None and completed_steps == fork_step + 1:
+                    receipt = session.controller.critic_branch_receipt
                 observe_truth(completed=True, interval_start_ns=start_ns)
                 state = session.env.state
                 if bool(np.any(state.terminated)):
@@ -337,6 +419,14 @@ def _run_episode(
     post_summary = post_payload.summary() if post_payload is not None else None
     condition_observed = attach_time_ns is not None if condition == "delayed_payload" else attach_time_ns is None
     complete = reason == "horizon" and failure is None and close_failure is None and condition_observed
+    branch_evidence = {}
+    if complete and return_horizon_steps is not None:
+        try:
+            branch_evidence = _capture_evidence(Path(playback_cfg.path_following.critic_episode_path),
+                playback_cfg.path_following.critic_capture, receipt, return_horizon_steps)
+        except Exception as error:
+            complete, reason = False, "error"
+            failure = {"type": type(error).__name__, "message": str(error)}
     tracking_ok = metric_summary["tracking_state"] in ("maintained", "recovered")
     if condition == "delayed_payload":
         tracking_ok = tracking_ok and post_summary is not None and post_summary["tracking_state"] in ("maintained", "recovered")
@@ -349,6 +439,7 @@ def _run_episode(
         "condition_observed": condition_observed,
         "tracking_success": complete and condition_observed and tracking_ok and metric_summary["progress_pass"],
         "runtime": evidence.summary(mode == "oat_path" or mode in _WM_MODES),
+        **branch_evidence,
     }
     if mode in _LATENT_MODES:
         summary["risk_diagnostics"] = session.controller.risk_diagnostics() if session is not None else None
@@ -365,7 +456,7 @@ def run_path_following_evaluation(
     expected = {"output_dir", "policy_checkpoint", "profile_path", "response_checkpoint", "pose_source", "device", "modes", "conditions", "seeds", "duration_s", "source_overrides", "thresholds"}
     latent_keys = {"world_model_checkpoint", "pretrained_actor_checkpoint", "latent_learning"}
     planner_keys = {"world_model_checkpoint", "planner_learning"}
-    planner_options = {"critic_checkpoint_path", "capture_critic_episodes", "horizon_scan_steps"}
+    planner_options = {"critic_checkpoint_path", "capture_critic_episodes", "critic_capture", "horizon_scan_steps"}
     if (set(cfg) - planner_options) not in (expected, expected | latent_keys, expected | planner_keys, expected | latent_keys | planner_keys):
         raise ValueError("use an explicit response, latent or planner_wm evaluation configuration")
     raw_thresholds = OmegaConf.to_container(cfg.thresholds, resolve=True)
@@ -382,6 +473,11 @@ def run_path_following_evaluation(
     modes, conditions, seeds = list(cfg.modes), list(cfg.conditions), list(cfg.seeds)
     if not modes or not conditions or not seeds or len(set(modes)) != len(modes) or len(set(conditions)) != len(conditions) or len(set(seeds)) != len(seeds) or not set(modes) <= _MODES or not set(conditions) <= _CONDITIONS:
         raise ValueError("provide explicit unique modes, conditions and seeds; no automatic sweep is selected")
+    program = _plain(cfg.get("critic_capture"))
+    if program is not None and (cfg.get("capture_critic_episodes") is not True or modes != ["planner_wm_frozen"]
+                                or conditions != ["clean"] or cfg.pose_source != "simulation"):
+        raise ValueError("paired critic_capture requires clean frozen Planner/WM training capture with simulation truth")
+    variants = _capture_variants(program)
     latent_learning = None
     if set(modes) & _LATENT_MODES:
         if not latent_keys <= set(cfg):
@@ -444,9 +540,11 @@ def run_path_following_evaluation(
         raise FileExistsError(f"evaluation output must be empty: {output}")
     cases = []
     with initialize_config_dir(version_base="1.3", config_dir=str(root / "conf/distill")):
+        base_overrides = ["task=g1_walk_flat/mujoco", "recording_profile=straight_payload"]
+        nominal = compose(config_name="config", overrides=base_overrides) if program is not None else None
         for condition in conditions:
             for mode in modes:
-                overrides = ["task=g1_walk_flat/mujoco", "recording_profile=straight_payload", *list(cfg.source_overrides)]
+                overrides = [*base_overrides, *list(cfg.source_overrides)]
                 if mode in _PLANNER_MODES:
                     overrides.append("path_following=planner_wm_lora")
                 elif mode in _LATENT_MODES:
@@ -454,6 +552,11 @@ def run_path_following_evaluation(
                 else:
                     overrides.append("path_following=online" if mode == "oat_path" else "~path_following")
                 playback_cfg = compose(config_name="config", overrides=overrides)
+                if nominal is not None and any(OmegaConf.select(playback_cfg, key) != OmegaConf.select(nominal, key)
+                                               for key in ("env", "reward", "play_profile", "training.play_only")):
+                    raise ValueError("paired critic_capture requires the nominal environment without custom physics, DR or payload overrides")
+                if OmegaConf.select(playback_cfg, "path_following.critic_capture") is not None:
+                    raise ValueError("define critic_capture only on the evaluation configuration")
                 OmegaConf.update(playback_cfg, "training.play_checkpoint_path", str(policy))
                 OmegaConf.update(playback_cfg, "official_playback.profile_path", str(profile) if profile is not None else None)
                 OmegaConf.update(playback_cfg, "training.play_use_checkpoint_profile", profile is None, force_add=True)
@@ -492,26 +595,50 @@ def run_path_following_evaluation(
                 if limit.shape != (2, 3) or not np.isfinite(limit).all() or not np.array_equal(limit[0], limit[1]) or limit[0, 0] <= 0 or not np.array_equal(limit[0, 1:], [0., 0.]):
                     raise ValueError("all evaluation modes require the same deterministic forward velocity limits")
                 for seed in seeds:
-                    seeded_cfg = OmegaConf.create(OmegaConf.to_container(playback_cfg, resolve=True))
-                    OmegaConf.update(seeded_cfg, "algo.seed", seed)
-                    cases.append((mode, condition, seed, seeded_cfg))
+                    for suffix, geometry, runtime in variants:
+                        seeded_cfg = OmegaConf.create(OmegaConf.to_container(playback_cfg, resolve=True))
+                        OmegaConf.update(seeded_cfg, "algo.seed", seed)
+                        if runtime is not None:
+                            OmegaConf.update(seeded_cfg, "training.seed", seed, force_add=True)
+                            OmegaConf.update(seeded_cfg, "path_following.learning.online.trajectory", geometry, merge=True)
+                            OmegaConf.update(seeded_cfg, "path_following.critic_capture", runtime, force_add=True)
+                        cases.append((mode, condition, seed, seeded_cfg, suffix))
     output.mkdir(parents=True, exist_ok=True)
     aggregate: dict[str, Any] = {"format": "sttt_path_following_evaluation", "schema_version": 1,
                                  "complete": False, "requested_cases": len(cases), "runs": [], "evaluation_config": _plain(cfg)}
     _publish(output / "summary.json", aggregate)
-    for mode, condition, seed, playback_cfg in cases:
-        name = f"{mode}__{condition}__seed_{seed}"
+    origins: set[str] = set()
+    pending: list[Path] = []
+    for mode, condition, seed, playback_cfg, suffix in cases:
+        name = f"{mode}__{condition}__seed_{seed}{suffix}"
         if capture:
-            OmegaConf.update(playback_cfg, "path_following.critic_episode_path", str(output / name / "episode.pt"))
+            archive = output / name / "episode.pt"
+            if program is not None:
+                archive = archive.with_suffix(".pending")
+                pending.append(archive)
+            OmegaConf.update(playback_cfg, "path_following.critic_episode_path", str(archive))
         result = _run_episode(playback_cfg, mode=mode, condition=condition, seed=seed, duration_s=float(duration),
-                              thresholds=thresholds, output=output / name, root=root, device=str(cfg.device), playback_deps=playback_deps)
+                              thresholds=thresholds, output=output / name, root=root, device=str(cfg.device), playback_deps=playback_deps,
+                              return_horizon_steps=program["return_horizon_steps"] if program is not None else None)
+        if program is not None and result["complete"] and result["critic_branch"]["branch"] == "reduce_turn":
+            try:
+                _validate_pair(aggregate["runs"][-1], result, origins)
+            except ValueError as error:
+                result.update(complete=False, tracking_success=False, stop_reason="error",
+                              error={"type": type(error).__name__, "message": str(error)})
+                _publish(output / name / "summary.json", result)
         if scan and mode in ("planner_wm_online", "planner_wm_action", "planner_wm_critic") and result["complete"]:
             result["horizon_scan"] = score_horizon_prefixes(output / name, scan, thresholds.lateral_tolerance_m)
             _publish(output / name / "summary.json", result)
         aggregate["runs"].append({"directory": name, **result})
         _publish(output / "summary.json", aggregate)
-        if result["stop_reason"] == "error":
+        if result["stop_reason"] == "error" or (program is not None and not result["complete"]):
             break  # No automatic retry or parameter search after a failed case.
     aggregate["complete"] = len(aggregate["runs"]) == len(cases) and all(run["complete"] for run in aggregate["runs"])
+    for archive in pending:
+        if aggregate["complete"]:
+            archive.rename(archive.with_suffix(".pt"))
+        else:
+            archive.unlink(missing_ok=True)
     _publish(output / "summary.json", aggregate)
     return aggregate

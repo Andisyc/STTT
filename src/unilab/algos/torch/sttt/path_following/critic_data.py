@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 from io import BytesIO
@@ -157,13 +158,45 @@ def _episode_id(policy_sha: str, case: dict) -> str:
     return sha256(encoded).hexdigest()
 
 
+def episode_family_id(episode: CriticEpisode) -> str:
+    """Group all command/reference variants of one frozen policy's physical reset, including v1 captures."""
+    case = episode.provenance
+    source = {key: case[key] for key in ('task', 'sim_backend', 'env', 'ctrl_dt', 'torch_seed', 'episode_index')}
+    source['training_seed'] = case.get('training_seed')
+    return _episode_id(episode.policy_checkpoint_sha256, source)
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
+
+
+def _validate_program(program: Any) -> None:
+    if (not isinstance(program, dict) or program.get('branch') not in ('continue_turn', 'reduce_turn')
+            or type(program.get('decision_step')) is not int or program['decision_step'] < 0):
+        raise ValueError('invalid critic capture_program branch or decision_step')
+
+
+def _validate_receipt(program: dict, receipt: Any) -> None:
+    if (not isinstance(receipt, dict) or receipt.keys() != {'origin_id', 'branch', 'decision_transition_id'}
+            or not _is_sha256(receipt['origin_id']) or receipt['branch'] != program['branch']
+            or type(receipt['decision_transition_id']) is not int
+            or receipt['decision_transition_id'] != program['decision_step']):
+        raise ValueError('invalid critic_branch receipt for the immutable capture_program')
+
+
 def _validate_source(raw: dict) -> None:
     for name in ('policy_checkpoint_sha256', 'wm_checkpoint_sha256'):
-        digest = raw[name]
-        if not isinstance(digest, str) or len(digest) != 64 or any(ch not in '0123456789abcdef' for ch in digest):
+        if not _is_sha256(raw[name]):
             raise ValueError(f'invalid critic episode {name}')
     case = dict(raw['provenance'])
     events = case.pop('payload_events')
+    if 'capture_program' in case:
+        _validate_program(case['capture_program'])
+        if 'critic_branch' not in case:
+            raise ValueError(f"critic capture ended before the fork ({raw['outcome']}): missing critic_branch receipt")
+        _validate_receipt(case['capture_program'], case.pop('critic_branch'))
+    elif 'critic_branch' in case:
+        raise ValueError('critic_branch receipt requires a capture_program')
     if (case['task'] != 'G1WalkFlat' or case['sim_backend'] != 'mujoco'
             or case['behavior'] != 'frozen_checkpoint_planner_tracker' or case['action_frame'] != 'executed_env_input'
             or type(case['torch_seed']) is not int or type(case['episode_index']) is not int or case['episode_index'] < 0
@@ -189,6 +222,11 @@ class CriticEpisodeWriter:
 
     def __init__(self, path: Path, *, wm_checkpoint_sha256: str, policy_checkpoint_sha256: str,
                  provenance: dict[str, Any], episode_index: int):
+        if 'critic_branch' in provenance or 'payload_events' in provenance:
+            raise ValueError('critic_branch and payload_events must be recorded by the writer, not supplied as provenance')
+        case = {**deepcopy(provenance), 'episode_index': episode_index}
+        if 'capture_program' in case:
+            _validate_program(case['capture_program'])
         path.parent.mkdir(parents=True, exist_ok=True)
         self.archive = ZipFile(path, 'x', allowZip64=True)
         self.rows: list[dict] = []
@@ -196,10 +234,19 @@ class CriticEpisodeWriter:
         self.reference: ReferenceTrajectory | None = None
         self.last_payload: tuple[bool, float] | None = None
         self.payload_available: bool | None = None
-        case = {**provenance, 'episode_index': episode_index}
         self.metadata = dict(episode_id=_episode_id(policy_checkpoint_sha256, case), wm_checkpoint_sha256=wm_checkpoint_sha256,
                              policy_checkpoint_sha256=policy_checkpoint_sha256, pose_source='simulation',
                              wm_updates=0, planner_updates=0, provenance={**case, 'payload_events': []})
+
+    def set_branch_receipt(self, origin_id: str, branch: str, decision_transition_id: int) -> None:
+        case = self.metadata['provenance']
+        if 'capture_program' not in case:
+            raise ValueError('critic_branch receipt requires a capture_program')
+        if 'critic_branch' in case:
+            raise ValueError('critic_branch receipt already recorded')
+        receipt = dict(origin_id=origin_id, branch=branch, decision_transition_id=decision_transition_id)
+        _validate_receipt(case['capture_program'], receipt)
+        case['critic_branch'] = receipt
 
     def payload(self, transition_id: int, info: dict) -> None:
         active_key, mass_key = 'runtime_payload_active', 'runtime_payload_added_mass_kg'
@@ -253,6 +300,11 @@ class CriticEpisodeWriter:
             self._flush()
             self.archive.writestr('manifest.json', json.dumps(dict(format=_FORMAT, chunks=self.chunks,
                                     outcome=outcome, **self.metadata), allow_nan=False))
+            case = self.metadata['provenance']
+            # Keep the original failure from act()/on_env_step(); loading this incomplete capture still fails.
+            if ('capture_program' in case and 'critic_branch' not in case
+                    and outcome not in ('runtime_error', 'localization_failure')):
+                raise ValueError(f'critic capture ended before the fork ({outcome}): missing critic_branch receipt')
         finally:
             self.archive.close()
 

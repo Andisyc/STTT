@@ -6,6 +6,13 @@ defaults:
 world_model_checkpoint: null
 critic_checkpoint_path: null
 capture_critic_episodes: false
+# Paired capture is opt-in. Each case uses zero-based steps and a signed physical yaw rate.
+# critic_capture:
+#   near_line_m: 0.15
+#   return_horizon_steps: 459  # Match the trainer; leave one further tick for the real successor query.
+#   cases: [{initial_lateral_m: 0.12, initial_heading_rad: 0.0, approach_start_step: 1, decision_step: 8, yaw_rate_rad_s: -0.2}]
+#   source_command_bounds: {policy_sha256: <source policy digest>, ranges: [[vx_min,vx_max],[vy_min,vy_max],[yaw_min,yaw_max]]}
+critic_capture: null
 # Evaluate prefixes of the same forecast against held-out measured turns, not separate runs.
 horizon_scan_steps: []
 # planner_wm_online: original two-LoRA baseline; planner_wm_action: add dense actions;

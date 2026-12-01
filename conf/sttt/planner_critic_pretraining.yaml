@@ -19,8 +19,7 @@ ranking:
   settled_heading_rad: 0.15
   dwell_steps: 10
   minimum_dwell_progress_m: 0.02
-  lateral_match_m: 0.02
-  minimum_pairs: 5  # distinct ordered episode pairs; never counts repeated adjacent frames
+  minimum_pairs: 5  # independent physical forks with distinct executed actions and measured returns
   minimum_accuracy: 0.65  # each head must pass independently
 training:
   hidden_dim: 128

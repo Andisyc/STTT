@@ -12,6 +12,7 @@ import torch
 from omegaconf import OmegaConf
 
 from unilab.algos.torch.sttt.odometry_runtime import create_pose_runtime
+from unilab.algos.torch.sttt.path_following.critic_capture import CriticCaptureProgram
 from unilab.algos.torch.sttt.path_following.critic_data import AlignedCriticData, CriticEpisodeWriter, RealCriticSample
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.latent_runtime import _ReceivingPoses, _canonical, _digest
@@ -30,6 +31,7 @@ class PlannerRuntimeConfig(PathFollowingRuntimeConfig):
     critic_episode_path: Path | None
     capture_provenance: dict[str, Any] | None
     wm_checkpoint_sha256: str | None
+    critic_capture: CriticCaptureProgram | None
 
 
 def _critic_contract(learning: PlannerOnlineConfig) -> dict[str, Any]:
@@ -98,7 +100,7 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
     required = {"enabled", "mode", "checkpoint_path", "learning_config_path", "learning", "update_interval_steps",
                 "max_cached_queries", "max_pending_windows", "max_trace_records", "pose", "resume_checkpoint_path", "save_checkpoint_path"}
     if (not isinstance(values, dict) or not required <= set(values)
-            or set(values) - required - {"critic_checkpoint_path", "critic_episode_path"}
+            or set(values) - required - {"critic_checkpoint_path", "critic_episode_path", "critic_capture"}
             or values["enabled"] is not True or values["mode"] != "planner_wm_lora"):
         raise ValueError("use path_following=planner_wm_lora; A/FiLM configuration is not accepted")
     if playback_cfg.action_mode != "policy" or int(playback_cfg.num_envs) != 1 or playback_cfg.keyboard:
@@ -155,6 +157,12 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
     critic_path = resolve(values.get("critic_checkpoint_path"))
     episode_path = resolve(values.get("critic_episode_path"))
     provenance = wm_digest = pretrained = None
+    capture = None
+    if values.get("critic_capture") is not None:
+        if episode_path is None:
+            raise ValueError("critic_capture requires critic_episode_path")
+        capture = CriticCaptureProgram.prepare(values["critic_capture"], source_profile=source["source_profile"],
+            policy_digest=digest, command_dim=spec.command_dim, nominal_speed=learning.trajectory.speed_m_s)
     if critic_path is not None:
         if not learning.adapt_world_model or not learning.adapt_planner or learning.action_weight <= 0:
             raise ValueError("a critic base requires Planner, WM and positive action supervision")
@@ -172,8 +180,10 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
                           env=OmegaConf.to_container(cfg.env, resolve=True, enum_to_str=True),
                           trajectory=asdict(learning.trajectory), ctrl_dt=profile.ctrl_dt,
                           behavior="frozen_checkpoint_planner_tracker", action_frame="executed_env_input")
+        if capture is not None:
+            provenance["capture_program"] = asdict(capture)
     runtime = PlannerRuntimeConfig(pose=pose, **counts, critic_episode_path=episode_path,
-                                  wm_checkpoint_sha256=wm_digest, capture_provenance=provenance)
+                                  wm_checkpoint_sha256=wm_digest, capture_provenance=provenance, critic_capture=capture)
     return PlannerRuntimeSetup(loaded, learning, runtime, resume, save, pretrained)
 
 
@@ -194,6 +204,9 @@ class PlannerPathFollowingController(PathFollowingController):
         self._capture_outcome = "recording_cut"
         self.last_pose_update = None
         parameter = next(updater.model.parameters())
+        self.critic_branch_receipt: dict[str, Any] | None = None
+        self._capture_bounds = (None if config.critic_capture is None else
+                                parameter.new_tensor(config.critic_capture.source_command_bounds.ranges))
         self.reference_geometry = ReferenceTrajectory.generate(updater.config.trajectory,
                                                                device=parameter.device, dtype=parameter.dtype)
         source = pose_runtime if pose_runtime is not None else create_pose_runtime(env, config.pose)
@@ -248,7 +261,10 @@ class PlannerPathFollowingController(PathFollowingController):
         with torch.no_grad():
             _, velocity = self.reference_geometry.local_segment(progress, 1, self.updater.ctrl_dt)
             template = torch.as_tensor(command, device=velocity.device, dtype=velocity.dtype)
-            return torch.cat((velocity[:, 0], template[:, 3:]), -1)
+            nominal = torch.cat((velocity[:, 0], template[:, 3:]), -1)
+            if self.config.critic_capture is not None:
+                self.config.critic_capture.apply(self._steps, nominal, self._capture_bounds)
+            return nominal
 
     def _receive_poses(self, update: Any, now_ns: int) -> None:
         self.last_pose_update = update
@@ -277,6 +293,14 @@ class PlannerPathFollowingController(PathFollowingController):
                                               self.updater.rollout.source_to_env)
                 if row is not None:
                     self._accept_critic_sample(row)
+                capture = self.config.critic_capture
+                if capture is not None and self._steps == capture.decision_step:
+                    origin_id = capture.origin_id(env=self.env, start_ns=self._start.timestamp_ns,
+                        now_ns=clock.timestamp_ns, ctrl_dt=self.updater.ctrl_dt, update=self.last_pose_update,
+                        measured=self.collector.reference, query=self._critic_data.queries[self._steps][1])
+                    self._critic_writer.set_branch_receipt(origin_id, capture.branch, self._steps)
+                    self.critic_branch_receipt = dict(origin_id=origin_id, branch=capture.branch,
+                                                      decision_transition_id=self._steps)
         return transformed
 
     def _accept_critic_sample(self, sample: RealCriticSample) -> None:
@@ -353,6 +377,7 @@ class PlannerPathFollowingController(PathFollowingController):
             self._critic_data.reset()
         self._critic_samples.clear()
         self._critic_alignment = None
+        self.critic_branch_receipt = None
         self.ego_history.clear()
         self.last_pose_update = None
         self.updater.discard_pending()

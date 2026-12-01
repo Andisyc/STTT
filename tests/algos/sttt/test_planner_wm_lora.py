@@ -397,3 +397,64 @@ def test_matched_evaluation_records_frozen_identification_and_dual_update_modes(
     assert adapted["runtime"]["wm_updates"] > 0 and adapted["runtime"]["planner_updates"] > 0
     assert all(run["metrics"]["time_coverage"] == 1. for run in result["runs"])
     assert all(env.closed and not env.autoreset for env in case.environments)
+
+
+def test_frozen_capture_replays_one_physical_origin_and_records_real_branch_actions(tmp_path):
+    """Full evaluator/session/archive on analytical I/O. The score path never follows the command."""
+    from types import SimpleNamespace
+
+    from test_path_following_evaluation import evaluation_case
+    from unilab.algos.torch.sttt.path_following.critic_data import load_critic_episode
+    from unilab.algos.torch.sttt.path_following.evaluation import run_path_following_evaluation
+
+    case, original, _ = evaluation_case(tmp_path / "evaluation", modes=("planner_wm_frozen",))
+    _, _, contract, model, _ = parts(tmp_path / "evaluation" / "inputs", case=case)
+    wm_path = save_world_model(tmp_path / "wm.pt", model, contract)
+    original.source_overrides = []
+    factory = case.deps["create_env"]
+
+    def create_env(*args, **kwargs):
+        env = factory(*args, **kwargs)
+        env.capture_rollout_snapshot = lambda: SimpleNamespace(backend_state={
+            "physics_state": env.get_base_pos().copy(),
+        })
+        return env
+
+    case.deps["create_env"] = create_env
+    with initialize_config_dir(version_base="1.3", config_dir=str(ROOT / "conf/sttt")):
+        preset = compose(config_name="planner_wm_evaluate")
+    fork = 4
+    cfg = OmegaConf.merge(preset, original, {
+        "world_model_checkpoint": str(wm_path), "capture_critic_episodes": True,
+        "planner_learning": {"online": {"lora_rank": 2}},
+        "critic_capture": {
+            "near_line_m": .15, "return_horizon_steps": 2,
+            "source_command_bounds": {"policy_sha256": contract["source"]["checkpoint_sha256"],
+                                      "ranges": [[0., 1.], [-1., 1.], [-1., 1.]]},
+            "cases": [{"initial_lateral_m": -.08, "initial_heading_rad": 0.,
+                       "yaw_rate_rad_s": .35, "approach_start_step": 1, "decision_step": fork}],
+        },
+    })
+    result = run_path_following_evaluation(cfg, root_dir=ROOT, playback_deps=case.deps)
+    assert result["complete"], result
+    episodes = [load_critic_episode(Path(cfg.output_dir) / run["directory"] / "episode.pt")
+                for run in result["runs"]]
+    assert len(episodes) == len(case.wrappers) == 2
+    receipts = [ep.provenance["critic_branch"] for ep in episodes]
+    assert {r["branch"] for r in receipts} == {"continue_turn", "reduce_turn"}
+    assert receipts[0]["origin_id"] == receipts[1]["origin_id"]
+    decisions = []
+    for ep, receipt, wrapper in zip(episodes, receipts, case.wrappers):
+        assert receipt["decision_transition_id"] == fork
+        rows = {row.transition_id: row for row in ep.samples}
+        decision = rows[fork]
+        decisions.append(decision)
+        expected_yaw = .35 if receipt["branch"] == "continue_turn" else 0.
+        assert rows[fork - 1].current.command[0, 2].item() == pytest.approx(.35)
+        assert decision.current.command[0, 2].item() == pytest.approx(expected_yaw)
+        assert rows[fork + 1].current.command[0, 2].item() == pytest.approx(0.)
+        # SyntheticWrapper reports 70% of the requested target as actually executed.
+        torch.testing.assert_close(decision.env_action, .7 * wrapper.actions[fork], rtol=0, atol=0)
+    torch.testing.assert_close(decisions[0].current.observation_history, decisions[1].current.observation_history)
+    torch.testing.assert_close(decisions[0].path.errors(), decisions[1].path.errors())
+    assert not torch.equal(decisions[0].env_action, decisions[1].env_action)

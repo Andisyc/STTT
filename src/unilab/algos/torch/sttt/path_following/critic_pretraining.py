@@ -14,7 +14,7 @@ from omegaconf import DictConfig, OmegaConf
 from unilab.algos.torch.distill.contracts.workflow import file_sha256
 
 from ..world_model.checkpoint import LoadedWorldModel, load_world_model
-from .critic_data import CriticEpisode, load_critic_episode
+from .critic_data import CriticEpisode, episode_family_id, load_critic_episode
 from .planner_critic import TwinCostCritic, critic_geometry, save_pretrained_critic, tracking_step_cost
 
 
@@ -43,15 +43,14 @@ class RankingConfig:
     settled_heading_rad: float
     dwell_steps: int
     minimum_dwell_progress_m: float
-    lateral_match_m: float
     minimum_pairs: int
     minimum_accuracy: float
 
     def __post_init__(self):
         if not (0 < self.crossing_deadband_m <= self.settled_lateral_m < self.near_line_m < math.inf):
             raise ValueError("invalid deadband, settlement or near-line threshold")
-        if not all(0 < v < math.inf for v in (self.settled_heading_rad, self.minimum_dwell_progress_m, self.lateral_match_m)):
-            raise ValueError("invalid heading, progress or lateral matching threshold")
+        if not all(0 < v < math.inf for v in (self.settled_heading_rad, self.minimum_dwell_progress_m)):
+            raise ValueError("invalid heading or progress threshold")
         if not all(type(v) is int and v >= 1 for v in (self.dwell_steps, self.minimum_pairs)) or not .5 < self.minimum_accuracy <= 1:
             raise ValueError("require positive dwell and pair count and above-chance per-head accuracy")
 
@@ -112,6 +111,7 @@ class EpisodeSamples:
     target: torch.Tensor
     outcome: torch.Tensor
     evidence: dict[str, Any]
+    transition_ids: torch.Tensor
 
 
 def _fragments(episode: CriticEpisode, dt_ns: int):
@@ -206,47 +206,91 @@ def build_critic_samples(episode: CriticEpisode, loaded_wm: LoadedWorldModel, *,
                 "covered_approach_decisions": covered_approaches, "observed_crossing_events": observed_crossings,
                 "examples": len(labels), "settled_approaches": int((labels == SETTLED).sum()),
                 "crossing_approaches": int((labels == CROSSED).sum()), "observed_loads_kg": sorted(loads)}
+    if "critic_branch" in episode.provenance:
+        evidence["critic_branch"] = episode.provenance["critic_branch"]
     return EpisodeSamples(join(encoded, (0, wm.feature_dim)), join(geometry, (0, width)), join(action, (0, 29)),
-                          join(targets, (0,)), labels, evidence)
+                          join(targets, (0,)), labels, evidence, torch.tensor(decision_ids, dtype=torch.long))
+
+
+def _fork_row(ep: EpisodeSamples, decision: int) -> int | None:
+    index = int(torch.searchsorted(ep.transition_ids, decision))
+    return index if index < len(ep.target) and ep.transition_ids[index] == decision else None
+
+
+def _share_fork_latents(episodes: Sequence[EpisodeSamples]) -> None:
+    """The WM posterior is sampled even in eval mode. Vary only the executed action at a verified fork."""
+    draws: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+    for ep in episodes:
+        receipt = ep.evidence.get("critic_branch")
+        if receipt is None:
+            continue
+        decision = receipt["decision_transition_id"]
+        index = _fork_row(ep, decision)
+        if index is None:
+            continue
+        key = (receipt["origin_id"], decision)
+        if key not in draws:
+            draws[key] = (ep.latent[index], ep.geometry[index])
+        else:
+            latent, geometry = draws[key]
+            if not torch.equal(geometry, ep.geometry[index]):
+                raise ValueError("same physical fork has inconsistent measured critic geometry")
+            ep.latent[index].copy_(latent)
 
 
 def ranking_evidence(episodes: Sequence[EpisodeSamples], scores: Sequence[torch.Tensor], cfg: RankingConfig) -> dict[str, Any]:
-    """One closest signed-offset comparison per distinct ordered episode pair, chosen without Q or cost."""
-    if len(scores) != len(episodes) or any(q.shape != (len(e.target), 2) or not q.isfinite().all()
+    """One vote per physical fork, comparing both heads with the measured cost ordering."""
+    if len(scores) != len(episodes) or any(q.shape != (len(e.target), 2) or not q.isfinite().all() or not e.target.isfinite().all()
                                             for q, e in zip(scores, episodes)):
-        raise ValueError("ranking requires two finite held-out predictions for every measured return")
-    crossing, settled = [], []
-    for ep in episodes:
-        lateral = ep.geometry[:, 0].numpy()
-        def ordered(label):
-            rows = np.flatnonzero(ep.outcome.numpy() == label)
-            return rows[np.argsort(lateral[rows], kind="stable")]
-        crossing.append(ordered(CROSSED))
-        settled.append(ordered(SETTLED))
-    correct = torch.zeros(2, dtype=torch.int64)
+        raise ValueError("ranking requires two finite held-out predictions for every finite measured return")
+    origins: dict[str, list[int]] = {}
+    unpaired = 0
+    for i, ep in enumerate(episodes):
+        receipt = ep.evidence.get("critic_branch")
+        if receipt is None:
+            unpaired += 1
+        else:
+            origins.setdefault(receipt["origin_id"], []).append(i)
+
+    excluded = dict(missing_branch=0, ambiguous_branch=0, decision_mismatch=0,
+                    incomplete_window=0, same_env_action=0, indistinguishable_return=0)
     matched = qualified = 0
-    for i, cross in enumerate(crossing):
-        x = episodes[i].geometry[cross, 0].numpy()
-        if not len(x):
+    correct = torch.zeros(2, dtype=torch.int64)
+    for indices in origins.values():
+        if len(indices) == 1:
+            excluded["missing_branch"] += 1
             continue
-        for j, hold in enumerate(settled):
-            if i == j or not len(hold):
-                continue
-            y = episodes[j].geometry[hold, 0].numpy()
-            idx = np.searchsorted(y, x)
-            lo, hi = np.maximum(idx - 1, 0), np.minimum(idx, len(y) - 1)
-            nearest = np.where(abs(x - y[lo]) <= abs(x - y[hi]), lo, hi)
-            dist = abs(x - y[nearest])
-            k = int(np.argmin(dist))
-            if dist[k] > cfg.lateral_match_m:
-                continue
-            a, b = int(cross[k]), int(hold[nearest[k]])
-            matched += 1
-            if episodes[i].target[a] > episodes[j].target[b]:
-                qualified += 1
-                correct += (scores[i][a] > scores[j][b]).long()
+        branches = {episodes[i].evidence["critic_branch"]["branch"]: i for i in indices}
+        if len(indices) != 2 or branches.keys() != {"continue_turn", "reduce_turn"}:
+            # Never choose between repeated realizations using the targets or predictions.
+            excluded["ambiguous_branch"] += 1
+            continue
+        i, j = branches["continue_turn"], branches["reduce_turn"]
+        a, b = episodes[i], episodes[j]
+        decision = a.evidence["critic_branch"]["decision_transition_id"]
+        if decision != b.evidence["critic_branch"]["decision_transition_id"]:
+            excluded["decision_mismatch"] += 1
+            continue
+        matched += 1
+        ia, ib = _fork_row(a, decision), _fork_row(b, decision)
+        if ia is None or ib is None:
+            excluded["incomplete_window"] += 1
+            continue
+        if not (torch.equal(a.latent[ia], b.latent[ib]) and torch.equal(a.geometry[ia], b.geometry[ib])):
+            raise ValueError("fork predictions must use the same WM draw and measured critic geometry")
+        if torch.allclose(a.action[ia], b.action[ib]):
+            excluded["same_env_action"] += 1
+            continue
+        ca, cb = float(a.target[ia]), float(b.target[ib])
+        if math.isclose(ca, cb, rel_tol=1e-5, abs_tol=1e-8):
+            excluded["indistinguishable_return"] += 1
+            continue
+        qualified += 1
+        correct += (scores[i][ia] > scores[j][ib] if ca > cb else scores[i][ia] < scores[j][ib]).long()
     accuracy = (correct.double() / qualified).tolist() if qualified else [0., 0.]
-    return {"matched_episode_pairs": matched, "ranking_pairs": qualified, "ranking_accuracy": accuracy,
+    return {"ranking_protocol": "same_origin_decision_env_action_measured_return_v1",
+            "matched_episode_pairs": matched, "ranking_pairs": qualified, "ranking_accuracy": accuracy,
+            "ranking_exclusions": excluded, "unpaired_episodes": unpaired,
             "eligible": qualified >= cfg.minimum_pairs and min(accuracy) >= cfg.minimum_accuracy}
 
 
@@ -267,6 +311,7 @@ def train_planner_critics(cfg: DictConfig | Mapping[str, Any], *, root_dir: str 
     loaded.model.requires_grad_(False)
     digest = file_sha256(wm_path)
     seen = set()
+    group_splits: dict[tuple[str, str], str] = {}
     def split(key):
         files = cfg["data"][key]
         if not isinstance(files, (list, tuple)) or not files:
@@ -277,15 +322,22 @@ def train_planner_critics(cfg: DictConfig | Mapping[str, Any], *, root_dir: str 
             if episode.episode_id in seen:
                 raise ValueError(f"duplicate episode identity within or across data splits: {episode.episode_id}")
             seen.add(episode.episode_id)
+            groups = [("episode family", episode_family_id(episode))]
+            receipt = episode.provenance.get("critic_branch")
+            if receipt is not None:
+                groups.append(("physical origin", receipt["origin_id"]))
+            for kind, identity in groups:
+                if group_splits.setdefault((kind, identity), key) != key:
+                    raise ValueError(f"{kind} shared across data splits: {identity}")
             result.append(build_critic_samples(episode, loaded, wm_checkpoint_sha256=digest, task=task,
                                                ranking=ranking, batch_size=train["batch_size"]))
-        if not any(len(ep.target) for ep in result):
+        if key == "train_files" and not any(len(ep.target) for ep in result):
             raise ValueError(f"{key} has no contiguous complete return windows of {task.return_horizon_steps} steps")
+        _share_fork_latents(result)
         return result
     training, validation = split("train_files"), split("validation_files")
-    loads = {m for ep in training for m in ep.evidence["observed_loads_kg"]}
-    if len(loads) < 2 or not all(any(ep.evidence[field] for ep in training) for field in ("settled_approaches", "crossing_approaches")):
-        raise ValueError("training requires observed multiple loads and both settled and crossing approaches")
+    if not all(any(ep.evidence[field] for ep in training) for field in ("settled_approaches", "crossing_approaches")):
+        raise ValueError("training requires both measured settled and crossing approaches")
     critic = TwinCostCritic(loaded.model.feature_dim, 2 + 5 * task.preview_points, hidden_dim=train["hidden_dim"]).to(loaded.model.action_scale)
     optimizer = torch.optim.Adam(critic.parameters(), lr=train["learning_rate"])
     evidence = [ep.evidence for ep in training]
@@ -313,7 +365,7 @@ def train_planner_critics(cfg: DictConfig | Mapping[str, Any], *, root_dir: str 
     report = ranking_evidence(validation, scores, ranking)
     errors = torch.cat([(q - ep.target[:, None]).double() for ep, q in zip(validation, scores)])
     report.update({"return_horizon_steps": task.return_horizon_steps, "omitted_discount_multiplier": task.gamma ** task.return_horizon_steps,
-                   "validation_examples": len(errors), "validation_rmse": errors.square().mean(0).sqrt().tolist(),
+                   "validation_examples": len(errors), "validation_rmse": errors.square().mean(0).sqrt().tolist() if len(errors) else None,
                    "training_examples": len(returns), "training_updates": train["updates"], "seed": cfg["seed"],
                    "eligibility_thresholds": asdict(ranking), "training_episodes": evidence,
                    "validation_episodes": [ep.evidence for ep in validation]})
