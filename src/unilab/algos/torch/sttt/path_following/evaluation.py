@@ -498,6 +498,11 @@ def run_path_following_evaluation(
     """Run only the explicitly listed modes/conditions/seeds. Never called by smoke unless I/O is injected."""
     if not isinstance(cfg, DictConfig):
         raise TypeError("evaluation requires the independent Hydra configuration")
+    if cfg.get("protocol") == "planner_command_lora":
+        if capture_action != "collect":
+            raise ValueError("command evaluation does not support critic episode recovery")
+        from .command_evaluation import run_command_evaluation
+        return run_command_evaluation(cfg, root_dir=root_dir, playback_deps=playback_deps)
     expected = {"output_dir", "policy_checkpoint", "profile_path", "response_checkpoint", "pose_source", "device", "modes", "conditions", "seeds", "duration_s", "source_overrides", "thresholds"}
     latent_keys = {"world_model_checkpoint", "pretrained_actor_checkpoint", "latent_learning"}
     planner_keys = {"world_model_checkpoint", "planner_learning"}

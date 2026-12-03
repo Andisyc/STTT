@@ -73,7 +73,8 @@ def test_non_learning_steps_preserve_legacy_update_count_and_loss(rendering, sta
     assert view.status(data).details[2] == "LoRA updates=2 loss=0.25"
 
 
-def test_draws_shared_reference_and_measured_slam_not_robot_truth(rendering):
+@pytest.mark.parametrize("with_reference", [True, False])
+def test_draws_shared_reference_and_measured_slam_not_robot_truth(rendering, with_reference):
     import torch
 
     from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory, ReferenceTrajectory, TrajectoryConfig
@@ -95,22 +96,30 @@ def test_draws_shared_reference_and_measured_slam_not_robot_truth(rendering):
     reference.state_at(end)
     session.controller = SimpleNamespace(
         config=SimpleNamespace(pose=PoseRuntimeConfig(odometry_source="cuvslam", slam_enabled=True)),
-        reference_geometry=geometry, collector=SimpleNamespace(reference=reference),
+        **({"reference_geometry": geometry, "collector": SimpleNamespace(reference=reference)} if with_reference else {}),
         last_pose_update=PoseRuntimeUpdate(
             (), "tracking", 0, 0, 0, False,
             (ReceivedPose(start, 40_000_000), ReceivedPose(end, 40_000_000)),
         ),
     )
+    if not with_reference:
+        session.last_update_stats = {"command_actor_version": 7}
     view = FADAPlaybackRendering(
         session, previous.model, previous.args, FADADemoRenderConfig(enabled=True),
     )
     view.observe_step()
     view.observe_step()  # Repeated display reads cannot manufacture new measurements.
     np.testing.assert_allclose(view.measured_path[-1], [.5, .1, .03], atol=1e-12)
-    np.testing.assert_allclose(view.reference_route[:, :2], geometry.xy[0].numpy(), atol=1e-12)
+    if with_reference:
+        np.testing.assert_allclose(view.reference_route[:, :2], geometry.xy[0].numpy(), atol=1e-12)
+    else:
+        assert view.reference_route is None
+        assert view.status(data).details[2] == "WM LoRA updates=7 | Planner LoRA updates=7"
     data.xpos[view.focus_body_id] = [100., 200., 300.]
     assert view.status(data).details[0] == "Pose: cuVSLAM SLAM | tracking | measurements=2"
-    assert view.status(data).details[1] == "Measured lateral=+0.100m yaw=+0.00deg"
+    assert view.status(data).details[1] == (
+        "Measured lateral=+0.100m yaw=+0.00deg" if with_reference else "Tracking body-frame velocity commands"
+    )
     scene = mujoco.MjvScene(previous.model, maxgeom=100)
     view.append_scene(scene, data)
     measured = [geom for geom in scene.geoms[:scene.ngeom] if geom.rgba[1] > .8]

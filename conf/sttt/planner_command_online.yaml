@@ -1,0 +1,14 @@
+online:
+  lora_rank: 8
+  lora_alpha: 16.0
+  wm_learning_rate: 0.0001
+  max_grad_norm: 1.0  # WM only; Planner step is bounded in its recursive solve.
+  action_weight: 1.0
+  motion_xy_tolerance_m: 0.01
+  motion_yaw_tolerance_rad: 0.02
+  ridge: 1.0
+  max_step_norm: 0.1
+  axis_weights: [1.0, 1.0, 1.0]
+  sigma2: 1.0
+  tile_size: 256
+  rollout_seed: 0

@@ -10,13 +10,13 @@ import torch
 
 from unilab.algos.torch.distill.fada.runtime_policy import FADAFutureQuery
 from unilab.algos.torch.sttt.path_following.contract import (
-    InterventionQueryRecord, PathFollowingWindowSample, _integer, owned_control,
+    InterventionQueryRecord, PathFollowingWindowSample, _integer, _owned_pose, owned_control,
 )
 from unilab.algos.torch.sttt.path_following.intervention import compose_joint_position_residual
 from unilab.algos.torch.sttt.path_following.reference import FixedStraightPath, pose_identity
 from unilab.algos.torch.sttt.path_following.trajectory import MeasuredTrajectory
 from unilab.algos.torch.sttt.path_following.window import ConstantResidualWindow
-from unilab.algos.torch.sttt.pose_data import AlignedPoseInterval, ControlInterval, PoseRuntimeUpdate
+from unilab.algos.torch.sttt.pose_data import AlignedPoseInterval, ControlInterval, PoseRuntimeUpdate, TimedPelvisPose
 from unilab.base.backend.sensors import SensorClock
 
 
@@ -249,3 +249,189 @@ class WindowCollector:
         self._active = None
         self._before = None
         self._closed = True
+
+
+@dataclass(frozen=True)
+class CommandStart:
+    """The first executed Planner query and raw ego inputs available at each history tick."""
+
+    observation_history: torch.Tensor
+    action_history: torch.Tensor
+    history_valid_mask: torch.Tensor
+    command: torch.Tensor
+    ego_motion: torch.Tensor
+    ego_valid: torch.Tensor
+    ego_age_s: torch.Tensor
+
+
+@dataclass(frozen=True)
+class CommandWindow:
+    sequence_id: int
+    window_id: int
+    start: CommandStart
+    sequence: dict[str, np.ndarray]
+    command_delta: np.ndarray
+    measured_delta: np.ndarray
+    actor_version: int
+    theta_exec: torch.Tensor
+    start_pose: TimedPelvisPose
+    end_pose: TimedPelvisPose
+
+
+def integrate_command_window(commands: np.ndarray, timestamps_ns: np.ndarray) -> np.ndarray:
+    """Compose held body velocities in the heading at the *start* of each tick."""
+    commands, times = np.asarray(commands), np.asarray(timestamps_ns)
+    if (commands.ndim != 2 or not len(commands) or commands.shape[1] < 3
+            or times.shape != (len(commands) + 1,) or times.dtype.kind != "i"
+            or not np.isfinite(commands).all() or not np.all(times[1:] > times[:-1])):
+        raise ValueError("expected finite per-tick commands and increasing physical nanosecond timestamps")
+    dx, dy, dyaw = (commands[:, :3] * (np.diff(times) * 1e-9)[:, None]).T
+    yaw = np.cumsum(dyaw)
+    heading = np.empty_like(yaw)
+    heading[0], heading[1:] = 0., yaw[:-1]
+    c, s = np.cos(heading), np.sin(heading)
+    return np.asarray([c @ dx - s @ dy, s @ dx + c @ dy,
+                       np.arctan2(np.sin(yaw[-1]), np.cos(yaw[-1]))], dtype=np.float32)
+
+
+@dataclass
+class _CommandEvidence:
+    window_id: int
+    start: CommandStart
+    actor_version: int
+    theta_exec: torch.Tensor
+    controls: list[ControlInterval] = field(default_factory=list)
+    records: dict[int, dict] = field(default_factory=dict)
+    aligned_count: int = 0
+    start_pose: TimedPelvisPose | None = None
+    end_pose: TimedPelvisPose | None = None
+
+
+def build_command_window(owner: _CommandEvidence, *, allow_legacy_phase_refresh: bool) -> CommandWindow:
+    # Offline sequence collection also imports the path_following package entry point.
+    from unilab.algos.torch.sttt.world_model.sequence_collection import aligned_window_sequence
+
+    assert owner.start_pose is not None and owner.end_pose is not None
+    sequence = aligned_window_sequence(owner.controls, owner.records, owner.start_pose, owner.end_pose,
+        observation_dim=owner.start.observation_history.shape[-1], command_dim=owner.start.command.shape[-1],
+        allow_legacy_phase_refresh=allow_legacy_phase_refresh)
+    return CommandWindow(owner.start_pose.sequence_id, owner.window_id, owner.start, sequence,
+        integrate_command_window(sequence["commands"], sequence["timestamps_ns"]),
+        sequence["window_delta"][0], owner.actor_version, owner.theta_exec, owner.start_pose, owner.end_pose)
+
+
+class CommandWindowCollector:
+    """Match sparse delayed labels to disjoint, executed H-step windows; no path or replay."""
+
+    def __init__(self, window_steps: int, *, ctrl_dt: float, max_cached_queries: int,
+                 max_alignment_age_ns: int, discarded: Counter[str], allow_legacy_phase_refresh: bool = False) -> None:
+        if not 1 <= window_steps <= max_cached_queries or max_alignment_age_ns < 1:
+            raise ValueError("command windows require positive H, alignment age and capacity for at least H steps")
+        self.window_steps = window_steps
+        self.period_ns = round(ctrl_dt * 1e9)
+        self.capacity = max_cached_queries
+        self.max_age_ns = max_alignment_age_ns
+        self.discarded = discarded
+        self._allow_phase_refresh = allow_legacy_phase_refresh
+        self._active: _CommandEvidence | None = None
+        self._pending: dict[int, _CommandEvidence] = {}
+        self._owners: dict[int, _CommandEvidence] = {}
+        self._window_id = self._next_transition = 0
+        self._last_aligned = -1
+        self._sequence_id: int | None = None
+        self._end_ns: int | None = None
+        self._epoch: int | None = None
+
+    @property
+    def at_boundary(self) -> bool:
+        return self._active is None
+
+    def begin_window(self, start: CommandStart, snapshot: tuple[int, torch.Tensor]) -> None:
+        if not self.at_boundary:
+            raise RuntimeError("cannot change actor or start history mid-window")
+        self._active = _CommandEvidence(self._window_id, start, *snapshot)
+        self._pending[self._window_id] = self._active
+        self._window_id += 1
+
+    def _remove(self, owner: _CommandEvidence, reason: str | None = None) -> None:
+        if reason is not None:
+            self.discarded[reason] += 1
+        if self._active is owner:
+            self._active = None
+        del self._pending[owner.window_id]
+        for control in owner.controls:
+            del self._owners[control.transition_id]
+
+    def cut(self, reason: str) -> None:
+        """Discard only unfinished evidence, never a window already admitted to the learner."""
+        for owner in tuple(self._pending.values()):
+            self._remove(owner, reason)
+
+    def _align(self, aligned: AlignedPoseInterval, epoch: int) -> None:
+        ctrl = aligned.control
+        i = ctrl.transition_id
+        if not self._last_aligned < i < self._next_transition or ctrl.sequence_id != self._sequence_id:
+            raise ValueError("pose alignment is not a unique historical interval of this sequence")
+        self._last_aligned = i
+        owner = self._owners.get(i)
+        if owner is None:  # Already expired or cut at the evaluation boundary.
+            return
+        committed = owner.controls[i - owner.controls[0].transition_id]
+        start, end = aligned.start_pose, aligned.end_pose
+        if ((ctrl.start_ns, ctrl.end_ns) != (committed.start_ns, committed.end_ns)
+                or not np.array_equal(ctrl.action, committed.action)
+                or not np.array_equal(ctrl.command, committed.command)):
+            raise ValueError("pose label does not match its executed control")
+        if (not start.valid or not end.valid or start.timestamp_ns != ctrl.start_ns
+                or end.timestamp_ns != ctrl.end_ns or pose_identity(start) != pose_identity(end)
+                or start.tracking_epoch != epoch or start.sequence_id != ctrl.sequence_id
+                or not start.frame_id or owner.start_pose is not None and start.frame_id != owner.start_pose.frame_id):
+            self._remove(owner, "invalid_pose_interval")
+            return
+        owner.aligned_count += 1
+        if i == owner.controls[0].transition_id:
+            owner.start_pose = _owned_pose(start)
+        if i == owner.controls[0].transition_id + self.window_steps - 1:
+            owner.end_pose = _owned_pose(end)
+
+    def commit(self, control: ControlInterval, record: dict, update: PoseRuntimeUpdate, *,
+               actor_version: int) -> tuple[CommandWindow, ...]:
+        active = self._active
+        if active is None or actor_version != active.actor_version:
+            raise RuntimeError("command execution must have exactly one actor version throughout H steps")
+        if (control.transition_id != self._next_transition or self._sequence_id not in (None, control.sequence_id)
+                or self._end_ns not in (None, control.start_ns)
+                or abs(control.end_ns - control.start_ns - self.period_ns) > 1):
+            raise ValueError("command window crossed a reset, gap or non-physical step")
+        self._sequence_id, self._end_ns = control.sequence_id, control.end_ns
+        self._next_transition += 1
+        active.controls.append(control)
+        active.records[control.transition_id] = record
+        self._owners[control.transition_id] = active
+        if len(active.controls) == self.window_steps:
+            self._active = None
+        if (update.invalidated or update.status == "lost" or update.sequence_id != control.sequence_id
+                or self._epoch not in (None, update.tracking_epoch)):
+            self.cut("localization_changed")
+            self._epoch = update.tracking_epoch
+            return ()
+        self._epoch = update.tracking_epoch
+        for aligned in update.aligned:
+            self._align(aligned, update.tracking_epoch)
+        ready = []
+        for owner in tuple(self._pending.values()):
+            if owner is self._active:
+                break
+            last = owner.controls[-1]
+            if control.end_ns - last.end_ns > self.max_age_ns:
+                self._remove(owner, "alignment_timeout")
+            elif owner.aligned_count == self.window_steps:
+                ready.append(build_command_window(owner, allow_legacy_phase_refresh=self._allow_phase_refresh))
+                self._remove(owner)
+            elif self._last_aligned >= last.transition_id:
+                self._remove(owner, "missing_pose_interval")
+            elif len(self._owners) > self.capacity:
+                self._remove(owner, "alignment_capacity")
+            else:
+                break  # Later windows cannot have labels before this alignment watermark.
+        return tuple(ready)

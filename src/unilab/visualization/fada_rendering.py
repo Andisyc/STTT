@@ -109,10 +109,12 @@ class FADAPlaybackRendering:
             yaw = float(np_yaw_from_quat(session.env.get_base_quat())[0])
             self._display_origin = np.asarray(base[:2], dtype=np.float64).copy()
             self._display_rotation = np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]])
-            xy = self.path_controller.reference_geometry.xy[0].detach().cpu().numpy()
-            xy = xy @ self._display_rotation.T + self._display_origin
             ground_z = float(np.min(session.env.get_foot_pos()[0, :, 2]))
-            self.reference_route = np.column_stack((xy, np.full(len(xy), ground_z + 0.015)))
+            self._measured_z = ground_z + 0.03
+            geometry = getattr(self.path_controller, "reference_geometry", None)
+            if geometry is not None:
+                xy = geometry.xy[0].detach().cpu().numpy() @ self._display_rotation.T + self._display_origin
+                self.reference_route = np.column_stack((xy, np.full(len(xy), ground_z + 0.015)))
         program = getattr(session, "command_program", None)
         if self.config.enabled and program is not None:
             # The command program starts along the robot's initial forward axis.
@@ -176,6 +178,9 @@ class FADAPlaybackRendering:
             if "path_wm_updates" in stats and "path_planner_updates" in stats:
                 self.wm_update_count = int(stats["path_wm_updates"])
                 self.planner_update_count = int(stats["path_planner_updates"])
+            elif "command_actor_version" in stats:
+                # Command calibration publishes exactly one WM/Planner pair per version.
+                self.wm_update_count = self.planner_update_count = int(stats["command_actor_version"])
             elif "loss" in stats:
                 self.update_count += 1
                 self.last_loss = float(stats["loss"])
@@ -205,10 +210,10 @@ class FADAPlaybackRendering:
                     continue
                 local = (pose.navigation_from_pelvis[:2, 3] - self._pose_origin) @ self._pose_rotation
                 world = local @ self._display_rotation.T + self._display_origin
-                self.measured_path.append(np.array([*world, self.reference_route[0, 2] + 0.015]))
+                self.measured_path.append(np.array([*world, self._measured_z]))
                 self._pose_timestamp_ns = pose.timestamp_ns
                 self.pose_samples += 1
-            reference = controller.collector.reference
+            reference = controller.collector.reference if getattr(controller, "reference_geometry", None) is not None else None
             if reference is not None:
                 self.path_errors = reference.current_state.errors()[0].detach().cpu().numpy()
 
@@ -298,7 +303,10 @@ class FADAPlaybackRendering:
             details[0] = f"Pose: {self.pose_label} | {self.pose_status} | measurements={self.pose_samples}"
             details[1] = (
                 f"Measured lateral={self.path_errors[0]:+.3f}m yaw={math.degrees(self.path_errors[1]):+.2f}deg"
-                if self.path_errors is not None else "Measured path error: waiting for paired poses"
+                if self.path_errors is not None else (
+                    "Tracking body-frame velocity commands" if not hasattr(self.path_controller, "reference_geometry")
+                    else "Measured path error: waiting for paired poses"
+                )
             )
         if self.config.enabled:
             program = getattr(self.session, "command_program", None)

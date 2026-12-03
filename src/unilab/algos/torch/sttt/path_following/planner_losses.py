@@ -55,13 +55,13 @@ def planner_parameter_change(parameters: Sequence[torch.Tensor],
 
 def identification_loss(model: LatentWorldModel, initial: LatentState,
                         batch: Mapping[str, torch.Tensor], *, xy_tolerance_m: float,
-                        yaw_tolerance_rad: float) -> dict[str, torch.Tensor]:
+                        yaw_tolerance_rad: float, generator: torch.Generator | None = None) -> dict[str, torch.Tensor]:
     """Replay actual ENV actions; never train WM against Planner goals or predictions."""
     latent = initial.detach()
     motions, bodies = [], []
     for action in batch["actions"].unbind(1):
         motions.append(model.motion(latent, action.detach()))
-        latent, _ = model.prior(latent, action.detach())
+        latent, _ = model.prior(latent, action.detach(), generator=generator)
         bodies.append(model.decode(latent))
     prediction = torch.stack(bodies, 1)
     valid = ~batch["terminal"].bool() & ~batch["is_first"][:, 1:].bool()
@@ -87,7 +87,7 @@ def identification_loss(model: LatentWorldModel, initial: LatentState,
 
 def action_consistency_loss(rollout: PlannerTrackerRollout, start: RolloutStart,
                             batch: Mapping[str, torch.Tensor],
-                            losses: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+                            losses: Mapping[str, torch.Tensor], *, recorded_clock: bool = False) -> dict[str, torch.Tensor]:
     """Compare ENV actions with just the newest proprioception exchanged.
 
     The last predicted observation has no recorded next command. Predictions
@@ -113,7 +113,10 @@ def action_consistency_loss(rollout: PlannerTrackerRollout, start: RolloutStart,
     command = batch["commands"].detach()
     next_command = command[row, step + 1]
     predicted_body = prediction[row, step]
-    if rollout.spec.family == "legacy":
+    if recorded_clock and rollout.spec.family == "legacy":
+        # The execution clock is an external input, including command-fixed restarts.
+        predicted_body = torch.cat((predicted_body[:, :64], real[:, -1, 64:66]), dim=-1)
+    elif rollout.spec.family == "legacy":
         predicted_body = rollout.with_source_phase(
             batch["observations"].detach()[row, step], predicted_body, command[row, step])
         # Both decisions use the identical external clock, not decoder phase.

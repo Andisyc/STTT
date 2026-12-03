@@ -43,6 +43,9 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("play_fada_online.py only supports MuJoCo backend.")
 
     device = OmegaConf.select(cfg, "training.device") or select_torch_device()
+    export_tracker = OmegaConf.select(cfg, "training.play_export_tracker_path")
+    if export_tracker and not OmegaConf.select(cfg, "online_adaptation.enabled", default=False):
+        raise ValueError("play_export_tracker_path requires OAT online adaptation")
     print(f"[play_fada_online] Device: {device}")
 
     args = _build_play_args(cfg, algo="fada")
@@ -87,6 +90,10 @@ def main(cfg: DictConfig) -> None:
             record_fada_playback(session, args, recording, render_config=render_config)
         else:
             _run_viewer(session, args, render_config)
+        if export_tracker:
+            from unilab.algos.torch.distill.fada.frozen_tracker import export_frozen_tracker
+
+            export_frozen_tracker(ROOT_DIR / export_tracker, session.controller, Path(checkpoint_path))
     finally:
         session.close()
 

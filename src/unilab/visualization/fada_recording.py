@@ -169,9 +169,10 @@ def record_fada_playback(
             if controller is not None else None
         )
         if evidence is not None:
+            geometry = getattr(controller, "reference_geometry", None)
             evidence.write(json.dumps({
                 "event": "source", "pose_source": rendering.pose_label,
-                "reference_task_xy_m": controller.reference_geometry.xy[0].detach().cpu().tolist(),
+                "reference_task_xy_m": None if geometry is None else geometry.xy[0].detach().cpu().tolist(),
                 "clock": "backend_physical_nanoseconds", "truth_fallback": False,
             }) + "\n")
             log(f"Pose source: {rendering.pose_label}; measured trajectory: {output.with_suffix('.poses.jsonl')}")

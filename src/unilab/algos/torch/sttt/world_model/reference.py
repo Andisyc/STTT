@@ -132,9 +132,9 @@ def categorical_probs(logits: torch.Tensor, unimix: float) -> torch.Tensor:
     return (1 - unimix) * probs + unimix / logits.shape[-1] if unimix else probs
 
 
-def categorical_sample(logits: torch.Tensor, unimix: float) -> torch.Tensor:
+def categorical_sample(logits: torch.Tensor, unimix: float, *, generator: torch.Generator | None = None) -> torch.Tensor:
     probs = categorical_probs(logits, unimix)
-    uniform = torch.rand(probs.shape[:-1], device=probs.device)
+    uniform = torch.rand(probs.shape[:-1], device=probs.device, generator=generator)
     indices = (uniform.unsqueeze(-1) > probs.cumsum(-1)).sum(-1).clamp_max(probs.shape[-1] - 1)
     hard = torch.zeros_like(probs).scatter_(-1, indices.unsqueeze(-1), 1.0)
     return probs + (hard - probs).detach()

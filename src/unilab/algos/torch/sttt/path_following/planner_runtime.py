@@ -42,6 +42,40 @@ def _critic_contract(learning: PlannerOnlineConfig) -> dict[str, Any]:
                 preview_spacing_m=learning.trajectory.preview_spacing_m)
 
 
+def bound_rollout_factory(loaded: LoadedWorldModel, playback: Any, env: Any):
+    """Bind imagination to the same joint mapping and control clock as execution."""
+    source = loaded.contract["source"]
+    actual = {
+        "target_joint_names": list(env.get_actuated_joint_names()),
+        "target_default_joint_angles": np.asarray(env.default_angles).reshape(-1).tolist(),
+        "target_action_scale": np.broadcast_to(np.asarray(env.cfg.control_config.action_scale), (29,)).tolist(),
+    }
+    for name, value in actual.items():
+        if _canonical(source[name]) != _canonical(value):
+            raise ValueError(f"WM deployment differs from collected {name}")
+    if float(env.cfg.ctrl_dt) != loaded.contract["data"]["ctrl_dt"]:
+        raise ValueError("WM control period differs from deployment")
+    return partial(PlannerTrackerRollout, policy=playback.policy, profile=playback.profile,
+                   preprocessing=source["preprocessing"], **actual)
+
+
+def validate_wm_policy(loaded: LoadedWorldModel, digest: str, profile: Any, spec: Any) -> None:
+    source, data = loaded.contract["source"], loaded.contract["data"]
+    expected_source = {"checkpoint_sha256": digest, "source_profile": _canonical(asdict(profile)),
+                       "preprocessing": _canonical(dict(spec.preprocessing)), "delta_frame": MOTION_FRAME,
+                       "delta_units": ["m", "m", "rad"], "ego_frame": "previous_measurement_horizontal_heading"}
+    for name, expected in expected_source.items():
+        if _canonical(source.get(name)) != expected:
+            raise ValueError(f"WM artifact is incompatible with actual {name}")
+    for name, expected in {"ctrl_dt": profile.ctrl_dt, "history_length": spec.history_length,
+                           "prediction_horizon": spec.prediction_horizon, "observation_dim": spec.obs_dim,
+                           "action_dim": spec.action_dim}.items():
+        if data.get(name) != expected:
+            raise ValueError(f"WM artifact is incompatible with actual {name}")
+    if data.get("command_dim", 7) != spec.command_dim or data.get("observation_contract", "official_compact_64_v1") != spec.observation_contract:
+        raise ValueError("WM observation/command identity differs from the policy")
+
+
 @dataclass(frozen=True)
 class PlannerRuntimeSetup:
     loaded: LoadedWorldModel
@@ -52,23 +86,7 @@ class PlannerRuntimeSetup:
     pretrained_critic: PretrainedCostCritic | None
 
     def bind(self, playback: Any, env: Any) -> PlannerLoRAUpdater:
-        source = self.loaded.contract["source"]
-        actual = {
-            "target_joint_names": list(env.get_actuated_joint_names()),
-            "target_default_joint_angles": np.asarray(env.default_angles).reshape(-1).tolist(),
-            "target_action_scale": np.broadcast_to(np.asarray(env.cfg.control_config.action_scale), (29,)).tolist(),
-        }
-        for name, value in actual.items():
-            if _canonical(source[name]) != _canonical(value):
-                raise ValueError(f"WM deployment differs from collected {name}")
-        if float(env.cfg.ctrl_dt) != self.loaded.contract["data"]["ctrl_dt"]:
-            raise ValueError("WM control period differs from deployment")
-
-        def rollout_factory(model):
-            return PlannerTrackerRollout(model, playback.policy, playback.profile, source["preprocessing"],
-                                         target_joint_names=actual["target_joint_names"],
-                                         target_default_joint_angles=actual["target_default_joint_angles"],
-                                         target_action_scale=actual["target_action_scale"])
+        rollout_factory = bound_rollout_factory(self.loaded, playback, env)
 
         if self.resume_checkpoint_path is None:
             critic = None if self.pretrained_critic is None else OnlineCostCritic(
@@ -127,20 +145,8 @@ def prepare_planner_path_following(node: Any, *, cfg: Any, playback_cfg: Any, ro
     loaded = load_world_model(model_path, device=device)
     with Path(checkpoint_path).open("rb") as handle:
         digest = _digest(handle)
-    source, data = loaded.contract["source"], loaded.contract["data"]
-    expected_source = {"checkpoint_sha256": digest, "source_profile": _canonical(asdict(profile)),
-                       "preprocessing": _canonical(dict(spec.preprocessing)), "delta_frame": MOTION_FRAME,
-                       "delta_units": ["m", "m", "rad"], "ego_frame": "previous_measurement_horizontal_heading"}
-    for name, expected in expected_source.items():
-        if _canonical(source.get(name)) != expected:
-            raise ValueError(f"WM artifact is incompatible with actual {name}")
-    for name, expected in {"ctrl_dt": profile.ctrl_dt, "history_length": spec.history_length,
-                           "prediction_horizon": spec.prediction_horizon, "observation_dim": spec.obs_dim,
-                           "action_dim": spec.action_dim}.items():
-        if data.get(name) != expected:
-            raise ValueError(f"WM artifact is incompatible with actual {name}")
-    if data.get("command_dim", 7) != spec.command_dim or data.get("observation_contract", "official_compact_64_v1") != spec.observation_contract:
-        raise ValueError("WM observation/command identity differs from the policy")
+    validate_wm_policy(loaded, digest, profile, spec)
+    source = loaded.contract["source"]
     counts = {name: values[name] for name in
               ("update_interval_steps", "max_cached_queries", "max_pending_windows", "max_trace_records")}
     if any(type(value) is not int or value < 1 for value in counts.values()):

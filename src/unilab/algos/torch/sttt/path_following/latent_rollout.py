@@ -1,4 +1,4 @@
-"""Differentiable Planner–Tracker rollout with external reference geometry."""
+"""Differentiable Planner–Tracker imagination from observed physical histories."""
 from __future__ import annotations
 
 import math
@@ -18,7 +18,18 @@ from unilab.algos.torch.distill.fada.runtime_policy import (
 from unilab.algos.torch.sttt.geometry import wrap_to_pi
 from unilab.algos.torch.sttt.path_following.intervention import compose_joint_position_residual
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
+from unilab.algos.torch.sttt.world_model.motion import motion_prefix
 from unilab.algos.torch.sttt.world_model.types import LatentState, RolloutStart
+
+
+@dataclass(frozen=True)
+class CommandRolloutStart:
+    """Physical state and SOURCE policy history; no path, residual or geometry."""
+
+    latent: LatentState
+    observation_history: torch.Tensor
+    action_history: torch.Tensor
+    history_valid_mask: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -32,6 +43,11 @@ class PlannerRolloutResult:
     body_delta: torch.Tensor
     terminal_path: PathState | None = None
     terminal_action: torch.Tensor | None = None
+
+    @property
+    def window_displacement(self) -> torch.Tensor:
+        """Window-frame x,y and accumulated yaw, using each interval's starting heading."""
+        return motion_prefix(self.body_delta)[:, -1]
 
 
 @dataclass(frozen=True)
@@ -218,16 +234,8 @@ class PlannerTrackerRollout:
         ego_motion = observations.new_zeros(batch, history, 3) if ego_motion is None else ego_motion
         ego_valid = torch.zeros(batch, history, 1, device=self.device, dtype=torch.bool) if ego_valid is None else ego_valid
         ego_age_s = observations.new_zeros(batch, history, 1) if ego_age_s is None else ego_age_s
-        for name, value, width in (("ego_motion", ego_motion, 3), ("ego_valid", ego_valid, 1), ("ego_age_s", ego_age_s, 1)):
-            if value is not None and (value.shape != (batch, history, width) or value.device != self.device):
-                raise ValueError(f"{name} must cover the full current [B,H,{width}] history")
-        previous_valid = torch.cat((torch.zeros_like(valid[:, :1]), valid[:, :-1]), dim=1)
-        env_actions = self.source_to_env(source_actions).masked_fill(~(valid & previous_valid).unsqueeze(-1), 0.)
-        with _frozen_model(self.model):
-            latent = self.model.encode_history(
-                observations, env_actions, valid,
-                ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s,
-            )
+        latent = self._encode_physical_history(
+            observations, source_actions, valid, ego_motion, ego_valid, ego_age_s, generator=None)
         if path_state is None:
             config = TrajectoryConfig(speed_m_s=max(float(command[:, :2].norm(dim=-1).mean()), .01))
             reference = ReferenceTrajectory.generate(config, batch_size=batch, device=self.device, dtype=self.dtype)
@@ -247,6 +255,39 @@ class PlannerTrackerRollout:
             ego_age_s=ego_age_s.detach().clone(),
             path_state=path_state.detach(),
         )
+
+    def _encode_physical_history(
+        self, observations: torch.Tensor, source_actions: torch.Tensor, valid: torch.Tensor,
+        ego_motion: torch.Tensor | None, ego_valid: torch.Tensor | None, ego_age_s: torch.Tensor | None,
+        generator: torch.Generator | None,
+    ) -> LatentState:
+        batch, history = observations.shape[:2]
+        for name, value, width in (("ego_motion", ego_motion, 3), ("ego_valid", ego_valid, 1), ("ego_age_s", ego_age_s, 1)):
+            if value is not None and (value.shape != (batch, history, width) or value.device != self.device):
+                raise ValueError(f"{name} must cover the full current [B,H,{width}] history")
+        previous_valid = torch.cat((torch.zeros_like(valid[:, :1]), valid[:, :-1]), dim=1)
+        env_actions = self.source_to_env(source_actions).masked_fill(~(valid & previous_valid).unsqueeze(-1), 0.)
+        with _frozen_model(self.model):
+            return self.model.encode_history(observations, env_actions, valid, ego_motion=ego_motion,
+                                             ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
+
+    @torch.no_grad()
+    def encode_command_start(
+        self, observation_history: torch.Tensor, action_history: torch.Tensor,
+        history_valid_mask: torch.Tensor, command: torch.Tensor, *,
+        ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
+        generator: torch.Generator,
+    ) -> CommandRolloutStart:
+        """Borrow the owned window histories; re-infer the posterior with this WM snapshot."""
+        obs, source, valid = observation_history.detach(), action_history.detach(), history_valid_mask.detach()
+        self._validate_history(obs, source, valid)
+        if (command.shape != (obs.shape[0], self.spec.command_dim) or command.device != self.device
+                or command.dtype != self.dtype or not bool(torch.isfinite(command).all())):
+            raise ValueError("command start requires the full finite deployed command")
+        if not isinstance(generator, torch.Generator):
+            raise ValueError("command rollout requires a private torch.Generator")
+        latent = self._encode_physical_history(obs, source, valid, ego_motion, ego_valid, ego_age_s, generator)
+        return CommandRolloutStart(latent, obs, source, valid)
 
     def _validate_context(
         self, batch: int, errors: torch.Tensor, command: torch.Tensor, residual: torch.Tensor,
@@ -281,9 +322,14 @@ class PlannerTrackerRollout:
     def advance_history(
         self, observations: torch.Tensor, source_actions: torch.Tensor, valid: torch.Tensor,
         next_observation: torch.Tensor, source_action: torch.Tensor, command: torch.Tensor,
+        *, next_source_phase: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Append one imagined observation and the preceding clipped SOURCE action."""
-        next_observation = self.with_source_phase(observations[:, -1], next_observation, command)
+        if next_source_phase is None:
+            next_observation = self.with_source_phase(observations[:, -1], next_observation, command)
+        else:
+            # Only the exogenous legacy clock is recorded. Proprioception is always predicted.
+            next_observation = torch.cat((next_observation[:, :64], next_source_phase), -1)
         # The existing prefix already has deployment padding: zero for official,
         # repeated reset observations for legacy. Shifting preserves both.
         return (torch.cat((observations[:, 1:], next_observation[:, None]), 1),
@@ -310,6 +356,93 @@ class PlannerTrackerRollout:
         if self.profile.clip_actions is not None:
             source = source.clamp(-self.profile.clip_actions, self.profile.clip_actions)
         return source, self.source_to_env(source)
+
+    def _imagine_step(
+        self, latent: LatentState, observations: torch.Tensor, history_actions: torch.Tensor,
+        valid: torch.Tensor, command: torch.Tensor, residual: torch.Tensor | None = None,
+        *, generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, LatentState]:
+        if residual is None:
+            source, action = self.policy_step(observations, history_actions, valid, command)
+        else:
+            source, action = self._policy_step(observations, history_actions, valid, command, residual=residual)
+        motion = self.model.motion(latent, action)
+        following, _ = self.model.prior(latent, action, generator=generator)
+        return source, action, motion, following
+
+    def run_command_window(
+        self, observation_history: torch.Tensor, action_history: torch.Tensor,
+        history_valid_mask: torch.Tensor, commands: torch.Tensor, *,
+        ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
+        generator: torch.Generator, source_phases: torch.Tensor | None = None,
+    ) -> PlannerRolloutResult:
+        """Replan on each recorded full command, not path feedback or replayed joint actions.
+
+        Supply a fresh, identically seeded device generator for paired predictions. All
+        categorical draws, including the initial posterior, come from that stream.
+        Legacy command_fixed clocks may restart on stop/start: supply the two recorded
+        phase channels per decision, never future proprioception. Official clocks are
+        already included in the recorded 7D commands.
+        """
+        if (commands.ndim != 3 or commands.shape[0] != observation_history.shape[0] or commands.shape[1] < 1
+                or commands.shape[2] != self.spec.command_dim or commands.dtype != self.dtype
+                or commands.device != self.device or not bool(torch.isfinite(commands).all())):
+            raise ValueError("command rollout requires finite full commands [B,H,command_dim] with H >= 1")
+        commands = commands.detach()
+        if source_phases is not None:
+            if (self.spec.family != "legacy" or source_phases.shape != (*commands.shape[:2], 2)
+                    or source_phases.dtype != self.dtype or source_phases.device != self.device
+                    or not bool(torch.isfinite(source_phases).all())
+                    or not torch.equal(source_phases[:, 0], observation_history[:, -1, 64:66])):
+                raise ValueError("recorded legacy phases must be finite [B,H,2] aligned to the start observation")
+            source_phases = source_phases.detach()
+        elif self.spec.family == "legacy" and self.profile.gait_clock_mode == "command_fixed" and commands.shape[1] > 1:
+            raise ValueError("legacy command_fixed windows require the recorded source clock at each decision")
+        start = self.encode_command_start(
+            observation_history, action_history, history_valid_mask, commands[:, 0],
+            ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
+        obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
+        latent = start.latent
+        source_actions, actions, motions = [], [], []
+        with _frozen_model(self.model), _frozen_model(self.policy.idm):
+            for tick, command in enumerate(commands.unbind(1)):
+                source, env, motion, latent = self._imagine_step(
+                    latent, obs, history_actions, valid, command, generator=generator)
+                source_actions.append(source)
+                actions.append(env)
+                motions.append(motion)
+                if tick + 1 < commands.shape[1]:
+                    obs, history_actions, valid = self.advance_history(
+                        obs, history_actions, valid, self.model.decode(latent), source, command,
+                        next_source_phase=None if source_phases is None else source_phases[:, tick + 1])
+        return PlannerRolloutResult(actions=torch.stack(actions, 1), source_actions=torch.stack(source_actions, 1),
+                                   commands=commands, final_latent=latent, body_delta=torch.stack(motions, 1))
+
+    @torch.enable_grad()
+    def linearize_command_window(
+        self, observation_history: torch.Tensor, action_history: torch.Tensor,
+        history_valid_mask: torch.Tensor, commands: torch.Tensor, *,
+        ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
+        generator: torch.Generator, parameters: Sequence[nn.Parameter],
+        source_phases: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return y[3], J[3,N] at the caller's installed execution-version LoRA.
+
+        One closed-loop forward, three reverse passes in the supplied coordinate order.
+        This is the categorical WM's straight-through surrogate Jacobian, not a finite
+        difference of its discontinuous sampled output. No parameter .grad is accumulated.
+        """
+        if observation_history.shape[0] != 1 or not parameters:
+            raise ValueError("linearization requires one execution window and ordered Planner parameters")
+        predicted = self.run_command_window(
+            observation_history, action_history, history_valid_mask, commands,
+            ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s,
+            generator=generator, source_phases=source_phases).window_displacement[0]
+        jacobian = predicted.new_empty((3, sum(parameter.numel() for parameter in parameters)))
+        for row in range(3):
+            gradients = torch.autograd.grad(predicted[row], parameters, retain_graph=row < 2)
+            torch.cat([gradient.reshape(-1) for gradient in gradients], out=jacobian[row])
+        return predicted.detach(), jacobian
 
     def run(
         self,
@@ -377,13 +510,8 @@ class PlannerTrackerRollout:
                         held_residual = actor(*inputs, adaptation_context=adaptation_context)
                     residuals.append(held_residual)
                     previous_residual = held_residual
-                if actor is None:
-                    source_action, action = self.policy_step(observations, history_actions, valid, command)
-                else:
-                    assert held_residual is not None
-                    source_action, action = self._policy_step(observations, history_actions, valid, command,
-                                                              residual=held_residual)
-                motion = self.model.motion(latent, action)
+                source_action, action, motion, next_latent = self._imagine_step(
+                    latent, observations, history_actions, valid, command, held_residual)
                 body_deltas.append(motion)
                 if actor is not None:
                     risks.append(self.model.risk(latent, action).sigmoid())
@@ -398,7 +526,7 @@ class PlannerTrackerRollout:
                     path, errors = following, next_errors
                     all_errors.append(errors)
                     deltas.append(delta)
-                latent, _ = self.model.prior(latent, action)
+                latent = next_latent
                 actions.append(action)
                 source_actions.append(source_action)
                 commands.append(command)

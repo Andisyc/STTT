@@ -44,7 +44,7 @@ def _path_delta(start, end) -> np.ndarray:
     return np.asarray([c*dx + s*dy, -s*dx + c*dy, yaw], dtype=np.float32)
 
 
-def _record_sequence(controls, records: Mapping[int, dict]) -> dict[str, np.ndarray]:
+def _record_sequence(controls, records: Mapping[int, dict], *, physical_fields: slice = slice(None)) -> dict[str, np.ndarray]:
     if not controls:
         raise ValueError("sequence requires executed controls")
     rows = [records[c.transition_id] for c in controls]
@@ -53,7 +53,7 @@ def _record_sequence(controls, records: Mapping[int, dict]) -> dict[str, np.ndar
             raise ValueError("records must form one physically contiguous episode")
         if not np.allclose(rows[i]["action"], control.action, atol=1e-7, rtol=0) or not np.allclose(rows[i]["command"][:3], control.command, atol=1e-7, rtol=0):
             raise ValueError("record does not match its actual executed interval")
-        if i and not np.array_equal(rows[i-1]["next_observation"], rows[i]["observation"]):
+        if i and not np.array_equal(rows[i-1]["next_observation"][physical_fields], rows[i]["observation"][physical_fields]):
             raise ValueError("adjacent records disagree on the same physical observation")
     n = len(rows)
     last = rows[-1]
@@ -78,25 +78,36 @@ def _record_sequence(controls, records: Mapping[int, dict]) -> dict[str, np.ndar
     return result
 
 
-def window_sequence(sample, records: Mapping[int, dict]) -> dict[str, np.ndarray]:
+def aligned_window_sequence(controls, records: Mapping[int, dict], start_pose, end_pose, *,
+                            observation_dim: int, command_dim: int, allow_legacy_phase_refresh: bool = False,
+                            ) -> dict[str, np.ndarray]:
     """Assemble online evidence; only measured endpoints supervise sparse motion.
 
     Records contain causal ego inputs captured at query time, never reconstructed
     from delayed labels.
     """
-    result = _record_sequence(sample.controls, records)
-    n = len(sample.controls)
-    if sample.start_pose.timestamp_ns != sample.controls[0].start_ns or sample.end_pose.timestamp_ns != sample.controls[-1].end_ns:
+    # In command-fixed 66D playback the command owner can reset the gait clock
+    # after the post-step observation but before the next physical policy query.
+    # Keep the actual query phases, without permitting measured proprioception to change.
+    fields = slice(64) if allow_legacy_phase_refresh and (observation_dim, command_dim) == (66, 3) else slice(None)
+    result = _record_sequence(controls, records, physical_fields=fields)
+    n = len(controls)
+    if start_pose.timestamp_ns != controls[0].start_ns or end_pose.timestamp_ns != controls[-1].end_ns:
         raise ValueError("window pose labels do not match executed physical endpoints")
     result["window_start"] = np.asarray([0], dtype=np.int64)
     result["window_end"] = np.asarray([n], dtype=np.int64)
-    result["window_delta"] = _path_delta(sample.start_pose, sample.end_pose)[None]
+    result["window_delta"] = _path_delta(start_pose, end_pose)[None]
     result["window_valid"] = np.ones(1, dtype=bool)
     if result["terminal"].any():
         raise ValueError("completed online windows must not contain terminal transitions")
+    return _arrays(result, {"data": {"observation_dim": observation_dim, "command_dim": command_dim}})
+
+
+def window_sequence(sample, records: Mapping[int, dict]) -> dict[str, np.ndarray]:
     query = sample.start_query
-    return _arrays(result, {"data": {"observation_dim": query.observation_history.shape[-1], "action_dim": 29,
-                                    "command_dim": query.command.shape[-1], "observation_contract": query.observation_contract}})
+    return aligned_window_sequence(sample.controls, records, sample.start_pose, sample.end_pose,
+                                   observation_dim=query.observation_history.shape[-1],
+                                   command_dim=query.command.shape[-1])
 
 
 class CausalEgoHistory:

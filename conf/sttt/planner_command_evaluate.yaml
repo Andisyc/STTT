@@ -1,0 +1,25 @@
+# uv run scripts/evaluate_path_following.py --config-name planner_command_evaluate ...
+protocol: planner_command_lora
+output_dir: null
+policy_checkpoint: null
+tracker_checkpoint_path: null  # Required, OAT-precalibrated Tracker for this policy.
+world_model_checkpoint: null
+profile_path: null  # Official policy requires its source profile; legacy embeds one.
+device: cpu
+pose_source: simulation
+seeds: []  # Explicitly select seeds; no simulation runs by default.
+source_overrides: []  # Applied to task=g1_walk_flat/mujoco, recording_profile=figure_eight.
+payload_kg: 3.0  # Attached on the first interval, retained for every arm and probe.
+windows_per_command: 4  # Actual control-window length comes from the WM.
+calibration_commands:
+  - [0.3, 0.0, 0.0]
+  - [0.5, 0.0, 0.0]
+  - [0.0, 0.2, 0.0]
+  - [0.0, -0.2, 0.0]
+  - [0.0, 0.0, 0.4]
+  - [0.0, 0.0, -0.4]
+figure_eight: {width_m: 4.0, height_m: 2.0, speed_m_s: 0.3, segment_duration_s: 0.8}
+velocity_pi:
+  kp: [0.3, 0.3, 0.3]
+  ki: [0.1, 0.1, 0.1]
+  integral_limit: [0.5, 0.5, 0.5]

@@ -29,6 +29,14 @@ question, its contracts, implementation evidence, and current design transition.
 前六步已接通运行期与有限评估工具；目前证据仅覆盖 CPU 离线验收，真实闭环效果仍待实测。
 普通 Planner/Tracker、独立执行层在线适应、几何计算与下述视觉定位诊断仍保留。
 
+### 速度指令校准与冻结验收
+
+`scripts/play_fada_online.py` 的 `path_following=planner_command_lora` 模式跟踪逐拍下发的机身速度，不生成参考线。`training.play_checkpoint_path` 是原始 Planner-IDM；`path_following.checkpoint_path` 是与该策略绑定的预训练 WM；`path_following.tracker_checkpoint_path` 是同源的预校准 IDM。已有 OAT 播放可通过 `training.play_export_tracker_path` 导出实际更新后的 Tracker。新模式保持 `online_adaptation.enabled=false`，不会再训练它。
+
+固定负载须从 reset 生效（`env.runtime_payload.attach_time_s=0`）。每个完整实测窗口先校准 WM，再递推更新 Planner。用 `path_following.save_checkpoint_path` 保存校准结果；`path_following.resume_checkpoint_path` 恢复参数、WM 优化器和历史矩阵。录制 `demo.figure_eight.enabled=true` 时要求已有校准 checkpoint，并在第一条八字指令前停止学习。旧路线仍使用 `path_following=planner_wm_lora`，两种在线 checkpoint 不通用。
+
+完整冻结对照入口是 `uv run scripts/evaluate_path_following.py --config-name planner_command_evaluate`。显式提供 `policy_checkpoint`、`world_model_checkpoint`、`tracker_checkpoint_path`、`output_dir` 和 `seeds`；官方策略还需 `profile_path`。同一负载和目标指令下比较校准后的 Planner、冻结标称 Planner 和速度 PI，分别报告前进、侧移、转向误差。
+
 `create_fada_playback_session(..., future_transform=callback)` 仅支持 official
 Planner-IDM checkpoint 的 policy 模式；不传回调时保持普通推理。回调接收
 `FADAFutureQuery`，其中历史、7D 命令、原始绝对 Planner future 为借用只读张量，

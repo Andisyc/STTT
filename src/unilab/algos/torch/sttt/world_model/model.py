@@ -112,11 +112,11 @@ class LatentWorldModel(nn.Module):
     def denormalize_action(self, action: torch.Tensor) -> torch.Tensor:
         return action * self.action_scale.to(action)
 
-    def prior(self, latent: LatentState, action: torch.Tensor) -> tuple[LatentState, torch.Tensor]:
+    def prior(self, latent: LatentState, action: torch.Tensor, *, generator: torch.Generator | None = None) -> tuple[LatentState, torch.Tensor]:
         belief, logits = self.prior_net(latent.state, latent.belief, self.normalize_action(action))
-        return LatentState(categorical_sample(logits, self.config.unimix), belief), logits
+        return LatentState(categorical_sample(logits, self.config.unimix, generator=generator), belief), logits
 
-    def posterior(self, previous: LatentState, previous_action: torch.Tensor, observation: torch.Tensor, *, ego_motion: torch.Tensor | None = None, ego_valid: torch.Tensor | None = None, ego_age_s: torch.Tensor | None = None, is_first: torch.Tensor | None = None) -> tuple[LatentState, torch.Tensor, torch.Tensor]:
+    def posterior(self, previous: LatentState, previous_action: torch.Tensor, observation: torch.Tensor, *, ego_motion: torch.Tensor | None = None, ego_valid: torch.Tensor | None = None, ego_age_s: torch.Tensor | None = None, is_first: torch.Tensor | None = None, generator: torch.Generator | None = None) -> tuple[LatentState, torch.Tensor, torch.Tensor]:
         batch = observation.shape[0]
         if observation.shape != (batch, self.config.obs_dim) or previous_action.shape != (batch, self.config.action_dim):
             raise ValueError("posterior observation/action dimensions differ from the model contract")
@@ -146,7 +146,7 @@ class LatentWorldModel(nn.Module):
         embedding = self.encoder(observation, motion, valid.to(observation), age)
         belief, prior_logits = self.prior_net(previous.state, previous.belief, self.normalize_action(previous_action))
         logits = self.posterior_net(belief, embedding)
-        return LatentState(categorical_sample(logits, self.config.unimix), belief), prior_logits, logits
+        return LatentState(categorical_sample(logits, self.config.unimix, generator=generator), belief), prior_logits, logits
 
     def decode(self, latent: LatentState) -> torch.Tensor:
         return self.proprio_decoder(latent.feature())
@@ -159,7 +159,7 @@ class LatentWorldModel(nn.Module):
     def risk(self, latent: LatentState, action: torch.Tensor) -> torch.Tensor:
         return self.risk_head(latent.feature(), self.normalize_action(action))
 
-    def encode_history(self, observations: torch.Tensor, previous_actions: torch.Tensor, valid_mask: torch.Tensor, *, ego_motion: torch.Tensor | None = None, ego_valid: torch.Tensor | None = None, ego_age_s: torch.Tensor | None = None) -> LatentState:
+    def encode_history(self, observations: torch.Tensor, previous_actions: torch.Tensor, valid_mask: torch.Tensor, *, ego_motion: torch.Tensor | None = None, ego_valid: torch.Tensor | None = None, ego_age_s: torch.Tensor | None = None, generator: torch.Generator | None = None) -> LatentState:
         if observations.ndim != 3 or observations.shape[-1] != self.config.obs_dim:
             raise ValueError("history observation width differs from the model contract")
         batch, steps = observations.shape[:2]
@@ -174,7 +174,7 @@ class LatentWorldModel(nn.Module):
             valid = valid_mask[:, index]
             def masked(value: torch.Tensor | None) -> torch.Tensor | None:
                 return None if value is None else torch.where(valid[:, None], value[:, index], 0)
-            next_latent, _, _ = self.posterior(latent, masked(previous_actions), masked(observations), ego_motion=masked(ego_motion), ego_valid=masked(ego_valid), ego_age_s=masked(ego_age_s), is_first=valid & ~seen)
+            next_latent, _, _ = self.posterior(latent, masked(previous_actions), masked(observations), ego_motion=masked(ego_motion), ego_valid=masked(ego_valid), ego_age_s=masked(ego_age_s), is_first=valid & ~seen, generator=generator)
             latent = LatentState(torch.where(valid[:, None, None], next_latent.state, latent.state), torch.where(valid[:, None], next_latent.belief, latent.belief))
             seen = seen | valid
         return latent

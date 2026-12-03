@@ -362,8 +362,10 @@ def create_fada_playback_session(
     path_setup = None
     latent_setup = None
     planner_setup = None
+    command_setup = None
     path_mode = getattr(path_node, "mode", "response")
-    if path_enabled and path_mode not in {"response", "latent_wm", "planner_wm_lora"}:
+    wm_modes = {"latent_wm", "planner_wm_lora", "planner_command_lora"}
+    if path_enabled and path_mode not in {"response", *wm_modes}:
         raise ValueError(f"unknown path_following mode: {path_mode}")
     official_playback = None
     if path_enabled and (future_transform is not None or prepare_rollout_branch):
@@ -425,7 +427,7 @@ def create_fada_playback_session(
             )
         else:
             architecture = loaded.policy.config
-            if future_transform is not None or (path_enabled and path_mode in {"latent_wm", "planner_wm_lora"}) or OmegaConf.select(cfg, "training.play_use_checkpoint_profile", default=False):
+            if future_transform is not None or (path_enabled and path_mode in wm_modes) or OmegaConf.select(cfg, "training.play_use_checkpoint_profile", default=False):
                 from unilab.algos.torch.distill.fada.legacy_deployment import legacy_profile_from_checkpoint
                 from unilab.algos.torch.distill.fada.runtime_policy import get_fada_runtime_spec
                 legacy_profile = legacy_profile_from_checkpoint(loaded.checkpoint)
@@ -433,12 +435,21 @@ def create_fada_playback_session(
                 architecture = get_fada_runtime_spec(loaded.policy)
 
         if path_enabled:
-            if official_profile is None and (legacy_profile is None or path_mode not in {"latent_wm", "planner_wm_lora"}):
+            if official_profile is None and (legacy_profile is None or path_mode not in wm_modes):
                 raise ValueError("response path following requires official playback; WM modes also admit bound g1_fada_state_v2")
             if path_mode == "latent_wm":
                 from unilab.algos.torch.sttt.path_following.latent_runtime import prepare_latent_path_following
 
                 latent_setup = prepare_latent_path_following(
+                    path_node, cfg=cfg, playback_cfg=playback_cfg, root_dir=root_dir,
+                    checkpoint_path=checkpoint_path, policy=loaded.policy,
+                    profile=official_profile if official_profile is not None else legacy_profile,
+                    spec=architecture, device=device_name,
+                )
+            elif path_mode == "planner_command_lora":
+                from unilab.algos.torch.sttt.path_following.command_setup import prepare_command_tracking
+
+                command_setup = prepare_command_tracking(
                     path_node, cfg=cfg, playback_cfg=playback_cfg, root_dir=root_dir,
                     checkpoint_path=checkpoint_path, policy=loaded.policy,
                     profile=official_profile if official_profile is not None else legacy_profile,
@@ -483,7 +494,7 @@ def create_fada_playback_session(
             f"horizon={architecture.prediction_horizon}"
         )
 
-    if path_enabled and path_setup is None and latent_setup is None and planner_setup is None:
+    if path_enabled and all(item is None for item in (path_setup, latent_setup, planner_setup, command_setup)):
         raise ValueError("path following requires official policy action mode")
 
     # B2: 通过 distill task config 构造环境, 键盘模式先收敛为静止零速 reset, 再核对 policy IO.
@@ -626,7 +637,24 @@ def create_fada_playback_session(
                 f"lora_alpha={lora_config.alpha}, lora_dropout={lora_config.dropout}"
             )
 
-        if planner_setup is not None:
+        if command_setup is not None:
+            from unilab.algos.torch.sttt.path_following.command_runtime import CommandTrackingController
+
+            path_updater = command_setup.bind(official_playback, env)
+            if command_program is not None and path_updater.published_version < 1:
+                raise ValueError("held-out playback requires at least one completed calibration update")
+            path_config = command_setup.runtime
+            pose_factory = resolved_deps.get("create_pose_runtime")
+            controller = CommandTrackingController(
+                controller, official_playback, env, path_updater, path_config,
+                pose_runtime=pose_factory(env, path_config.pose) if pose_factory is not None else None,
+                save_checkpoint_path=command_setup.save_checkpoint_path,
+            )
+            if command_program is not None:
+                controller.freeze_for_evaluation()
+            log(f"Planner command tracking: source={path_config.pose.odometry_source}, "
+                f"window_steps={path_updater.window_steps}")
+        elif planner_setup is not None:
             from unilab.algos.torch.sttt.path_following.planner_runtime import PlannerPathFollowingController
 
             path_updater = planner_setup.bind(official_playback, env)
