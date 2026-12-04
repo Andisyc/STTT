@@ -229,7 +229,8 @@ class PretrainingSequenceSampler:
                for i in selected):
             raise ValueError("pretraining start indices must be integers in [0, num_starts)")
         if self._replay is not None:
-            batch = self._replay.sample_indices(selected, device=device, include_source_history=self.include_source_history)
+            batch = self._replay.sample_indices([int(i) for i in selected], device=device,
+                                                include_source_history=self.include_source_history)
         else:
             batch = self._sample_archive(selected, device)
         if self._teacher_table is not None:
