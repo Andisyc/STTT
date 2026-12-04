@@ -13,6 +13,28 @@ if TYPE_CHECKING:
     from ..path_following.latent_rollout import PlannerTrackerRollout
 
 
+@torch.no_grad()
+def episode_teacher_actions(rollout, raw, out, chunk_size: int) -> None:
+    """Deployment histories for each measured decision. Index zero is never a target."""
+    from ..path_following.latent_rollout import _frozen_model
+
+    history = rollout.spec.history_length
+    obs, source, cmd = (torch.as_tensor(raw[name], device=rollout.device)
+                        for name in ("observations", "source_actions", "commands"))
+    lag = torch.arange(1 - history, 1, device=obs.device)
+    with _frozen_model(rollout.policy):
+        for start in range(1, len(cmd), chunk_size):
+            end = min(start + chunk_size, len(cmd))
+            idx = torch.arange(start, end, device=obs.device)[:, None] + lag
+            valid = idx >= 0
+            measured = obs[idx.clamp_min(0)]
+            if rollout.spec.family != "legacy":
+                measured.masked_fill_(~valid[..., None], 0.)
+            previous = source[(idx - 1).clamp_min(0)].masked_fill_(idx[..., None] < 1, 0.)
+            target = rollout.policy_step(measured, previous, valid, cmd[start:end])[1]
+            out[start:end] = target.cpu().numpy()
+
+
 def build_policy_start_history(batch: PretrainingBatch, rollout: PlannerTrackerRollout):
     """Include the measured origin, paired with the SOURCE action preceding each frame."""
     if batch.policy_source_action_history is None:
@@ -57,7 +79,9 @@ def rolling_action_consistency_loss(rollout: PlannerTrackerRollout, batch: Pretr
             ledger = torch.cat((prefix[:, 1:], future), 1)
             return ledger.unfold(1, prefix.shape[1], 1).movedim(-1, 2)
 
-        real, student = windows(observations, real), windows(observations, student)
+        cached = batch.teacher_env_actions
+        teacher = windows(observations, real) if cached is None else None
+        student = windows(observations, student)
         source = windows(source, batch.sequence["source_actions"][:, :-1].detach())
         valid = windows(valid, batch.observation_mask[:, 1:-1])
         commands = batch.sequence["commands"][:, 1:].detach()
@@ -66,18 +90,30 @@ def rolling_action_consistency_loss(rollout: PlannerTrackerRollout, batch: Pretr
             return rollout.policy_step(obs, actions, mask, cmd)[1]
 
         with _frozen_model(rollout.policy):
-            # Bound both the policy forward and its saved activations by the WM microbatch.
-            # Recompute under identical frozen/eval flags even if a caller restores adapters.
+            # Keep activations within half the available CUDA headroom. Measure one
+            # policy chunk, then checkpoint overflow chunks (backward needs workspace).
+            cuda = prediction.is_cuda and torch.is_grad_enabled() and prediction.requires_grad
+            initial = torch.cuda.memory_allocated(prediction.device) if cuda else 0
+            budget = ((torch.cuda.mem_get_info(prediction.device)[0]
+                       + torch.cuda.memory_reserved(prediction.device) - initial) // 2 if cuda else 0)
+            chunk_bytes = 0
             for r, t in zip(row.split(len(prediction)), step.split(len(prediction))):
                 args = source[r, t], valid[r, t], commands[r, t]
-                with torch.no_grad():
-                    target = env_action(real[r, t], *args)
+                if cached is None:
+                    with torch.no_grad():
+                        target = env_action(teacher[r, t], *args)
+                else:
+                    target = cached[r, t]
                 imagined = student[r, t]
-                if torch.is_grad_enabled() and imagined.requires_grad:
+                used = torch.cuda.memory_allocated(prediction.device) - initial if cuda else 0
+                recompute = cuda and (budget < 256 * 1024**2 or used + chunk_bytes > budget)
+                if recompute:
                     action = checkpoint(env_action, imagined, *args, use_reentrant=False, preserve_rng_state=False,
                                         context_fn=lambda: (nullcontext(), _frozen_model(rollout.policy)))
                 else:
                     action = env_action(imagined, *args)
+                    if cuda and not chunk_bytes:
+                        chunk_bytes = max(1, torch.cuda.memory_allocated(prediction.device) - initial - used)
                 mse = (action - target).square().mean(-1)
                 error_sum = error_sum + mse.sum()
                 early_sum = early_sum + torch.where(t < 5, mse.detach(), 0.).sum()

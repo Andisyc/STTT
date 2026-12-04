@@ -352,6 +352,10 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
     if supervised:
         from ..path_following.pretraining import build_policy_rollout
         policy_rollout = build_policy_rollout(model, contract, policy_path, device=device)
+        chunk = training["microbatch_size"] or batch_size
+        validation_sampler.cache_teacher_actions(policy_rollout, chunk_size=chunk)
+        if optimizer_steps < max_updates:
+            sampler.cache_teacher_actions(policy_rollout, chunk_size=chunk)
         # Reject an incompatible comparator before spending the training budget.
         baseline = load_world_model(baseline_path, expected_contract=contract, device=device)
         # Use identical crop partition and RNG for baseline and candidate physical metrics.

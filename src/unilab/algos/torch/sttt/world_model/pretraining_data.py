@@ -6,7 +6,7 @@ import json
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from numbers import Integral
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +36,7 @@ class PretrainingBatch:
     transition_mask: torch.Tensor
     origins: tuple[tuple[str, int], ...]
     policy_source_action_history: torch.Tensor | None = None  # includes the origin's preceding action
+    teacher_env_actions: torch.Tensor | None = None  # observed decisions at origin+1 onward
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,7 @@ class PretrainingSequenceSampler:
         self._cache: OrderedDict[int, dict[str, np.ndarray]] = OrderedDict()
         self._replay: EpisodeReplay | None = None
         self._contract_json: str | None = None
+        self._teacher_table: tuple[np.ndarray, np.ndarray] | None = None
         seen: set[Path] = set()
         total = 0
         for directory in paths:
@@ -181,6 +183,24 @@ class PretrainingSequenceSampler:
         self._cache[index] = arrays
         return arrays
 
+    def cache_teacher_actions(self, rollout, *, chunk_size: int) -> None:
+        """Materialize frozen ENV targets once for this immutable split and policy."""
+        from .action_supervision import episode_teacher_actions
+
+        chunk_size = _positive_integer(chunk_size, "chunk_size")
+        # Tail padding keeps each crop within its own episode, including the last crop.
+        width = self.prediction_steps - 1
+        actions = np.zeros((sum(s.steps + width for s in self._shards), 29), dtype=np.float32)
+        starts = np.empty(self.num_starts, dtype=np.int64)
+        offset = first = 0
+        for index, shard in enumerate(self._shards):
+            raw = self._load_shard(index)
+            episode_teacher_actions(rollout, raw, actions[offset:offset + shard.steps], chunk_size)
+            starts[first:self._ends[index]] = offset + 1 + self.window_steps * np.arange(shard.starts)
+            offset += shard.steps + width
+            first = self._ends[index]
+        self._teacher_table = actions, starts
+
     def preload(self) -> None:
         """Load the indexed training data into the original in-memory replay."""
         from .replay import EpisodeReplay
@@ -209,8 +229,16 @@ class PretrainingSequenceSampler:
                for i in selected):
             raise ValueError("pretraining start indices must be integers in [0, num_starts)")
         if self._replay is not None:
-            return self._replay.sample_indices([int(index) for index in selected], device=device,
-                                               include_source_history=self.include_source_history)
+            batch = self._replay.sample_indices(selected, device=device, include_source_history=self.include_source_history)
+        else:
+            batch = self._sample_archive(selected, device)
+        if self._teacher_table is not None:
+            actions, starts = self._teacher_table
+            rows = starts[selected, None] + np.arange(self.prediction_steps - 1)
+            batch = replace(batch, teacher_env_actions=torch.as_tensor(actions[rows], device=device))
+        return batch
+
+    def _sample_archive(self, selected, device) -> PretrainingBatch:
         grouped: dict[int, list[tuple[int, int]]] = {}
         for row, selected_index in enumerate(selected):
             shard_index = bisect_right(self._ends, int(selected_index))

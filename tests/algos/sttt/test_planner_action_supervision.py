@@ -234,6 +234,39 @@ def test_offline_rolling_history_matches_playback_and_backpropagates_earlier_fra
     assert all(crop.sequence[key].grad is None for key in ("observations", "source_actions", "commands"))
 
 
+def test_cached_teacher_matches_playback_at_overlapping_and_padded_crops(decisions, tmp_path):
+    from unilab.algos.torch.sttt.world_model.pretraining_data import PretrainingSequenceSampler
+    from unilab.algos.torch.sttt.world_model.sequence_data import SequenceDatasetWriter
+
+    rollout, queries, _, record = decisions
+    raw = sequence(steps=4)
+    for key in ("observations", "commands", "actions", "source_actions"):
+        raw[key] = record[key][0].detach().numpy()
+    raw["actions"] = raw["actions"] + .7
+    contract = {"data": {"window_steps": 1, "history_length": rollout.spec.history_length,
+                         "ctrl_dt": float(raw["timestamps_ns"][1] - raw["timestamps_ns"][0]) * 1e-9,
+                         "observation_dim": rollout.spec.obs_dim, "command_dim": rollout.spec.command_dim,
+                         "observation_contract": rollout.spec.observation_contract}}
+    with SequenceDatasetWriter(tmp_path / "data", contract) as writer:
+        writer.append(raw)
+    sampler = PretrainingSequenceSampler(tmp_path / "data", rollout_windows=4, include_source_history=True)
+    indices = [2, 0, 3, 2]
+    before = sampler.sample_indices(indices)
+    sampler.cache_teacher_actions(rollout, chunk_size=2)
+    sampler.preload()
+    after = sampler.sample_indices(indices)
+    measured = torch.cat([_playback_action(rollout, q, q.observation_history) for q in queries[1:]])
+    torch.testing.assert_close(after.teacher_env_actions[1], measured)
+    torch.testing.assert_close(after.teacher_env_actions[0, 0], measured[-1])
+    assert not after.teacher_env_actions[2].any()
+    gradients = []
+    for batch in (before, after):
+        prediction = (batch.sequence["observations"][:, 1:] + .15).requires_grad_()
+        loss = rolling_action_consistency_loss(rollout, batch, prediction)["action_loss"]
+        gradients.append((loss.detach(), torch.autograd.grad(loss, prediction)[0]))
+    torch.testing.assert_close(gradients[0], gradients[1], atol=1e-8, rtol=2e-4)
+
+
 def test_offline_action_mask_keeps_last_executed_decision_but_never_crosses_boundary(decisions):
     rollout, _, _, record = decisions
     batch = _policy_crops(rollout, record, [0, 2, 3])
