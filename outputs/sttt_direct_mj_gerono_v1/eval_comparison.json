@@ -1,0 +1,3871 @@
+{
+  "arm_order": [
+    "oat",
+    "sttt",
+    "direct"
+  ],
+  "axes": [
+    "vx_m_s",
+    "vy_m_s",
+    "yaw_rad_s"
+  ],
+  "axis_weights": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "nominal_runs": 9,
+  "completed_runs": {
+    "oat": 6,
+    "sttt": 9,
+    "direct": 6
+  },
+  "observed_windows": {
+    "oat": 259,
+    "sttt": 288,
+    "direct": 249
+  },
+  "prescribed_windows_per_arm": 288,
+  "original_outcomes_all": [
+    {
+      "seed": 3,
+      "schedule": "mixed_steps",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.07115468582924223,
+            0.07238845650135772,
+            0.17124666075687855
+          ],
+          "weighted_window_loss": 0.001185185592569091,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0009445687976901594,
+              "velocity_mae": [
+                0.0618406618013978,
+                0.059414992574602365,
+                0.13499075081199408
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.001044792638319743,
+              "velocity_mae": [
+                0.06809035781770945,
+                0.1113639902905561,
+                0.13610450667329133
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005681113498244933,
+              "velocity_mae": [
+                0.06209525978192687,
+                0.04069653514306992,
+                0.13249314681161195
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0021832695844419695,
+              "velocity_mae": [
+                0.09259246391593479,
+                0.0780783079972025,
+                0.28139823873061687
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.07122684964997461,
+            0.06070100692795677,
+            0.13609161294880323
+          ],
+          "weighted_window_loss": 0.0007864015462472234,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005902147596249734,
+              "velocity_mae": [
+                0.07456173188984394,
+                0.03376053646206856,
+                0.12605255178641528
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0007786161824716172,
+              "velocity_mae": [
+                0.07190794567577541,
+                0.0900582253234461,
+                0.11907197767868638
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005014037293632795,
+              "velocity_mae": [
+                0.05759818013757467,
+                0.043139544141013175,
+                0.10677895275875926
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0012753715135290233,
+              "velocity_mae": [
+                0.08083954089670442,
+                0.07584572178529925,
+                0.192462969571352
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.05991206420731032,
+            0.06402586182048253,
+            0.14789769491471816
+          ],
+          "weighted_window_loss": 0.0009256064411460247,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006447130684433683,
+              "velocity_mae": [
+                0.055454084649682045,
+                0.051354735624045134,
+                0.1174190707388334
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00099543560185115,
+              "velocity_mae": [
+                0.05474217585287988,
+                0.09679727849288611,
+                0.16274002962745726
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00023666309132154792,
+              "velocity_mae": [
+                0.05199299892410636,
+                0.0462511190562509,
+                0.05928195430897176
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0018256140029680322,
+              "velocity_mae": [
+                0.077458997402573,
+                0.06170031410874799,
+                0.2521497249836102
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 3,
+      "schedule": "reverse_transitions",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08090459848972387,
+            0.0519769422862737,
+            0.10822684023878537
+          ],
+          "weighted_window_loss": 0.0007337584671449559,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0008045391293872068,
+              "velocity_mae": [
+                0.06539229769259691,
+                0.03711158991791308,
+                0.14174478565109894
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0009008958401113622,
+              "velocity_mae": [
+                0.08160618126566987,
+                0.047568212103215046,
+                0.12097724131308496
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006090013082426717,
+              "velocity_mae": [
+                0.09311021014582366,
+                0.057699600292835385,
+                0.08724879939109087
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006205975908385828,
+              "velocity_mae": [
+                0.08350970485480502,
+                0.06552836683113128,
+                0.08293653459986672
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08576783202443039,
+            0.034656570285278576,
+            0.1091940048354445
+          ],
+          "weighted_window_loss": 0.0006535768463023911,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005777149384720668,
+              "velocity_mae": [
+                0.06383348198141903,
+                0.02211494604125619,
+                0.11935994698433205
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0010464645075797454,
+              "velocity_mae": [
+                0.107250531000318,
+                0.043146055249962956,
+                0.1382557989563793
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000581157088009778,
+              "velocity_mae": [
+                0.08771271357545629,
+                0.03664401185233146,
+                0.10822428273968399
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00040897085114797446,
+              "velocity_mae": [
+                0.08427460154052824,
+                0.0367212679975637,
+                0.07093599066138268
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.07768564813886769,
+            0.04330117778181375,
+            0.10165138235606719
+          ],
+          "weighted_window_loss": 0.0006644363231139754,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005442824223915767,
+              "velocity_mae": [
+                0.054200771264731884,
+                0.029181957943364978,
+                0.11214383994229138
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0010803847124245573,
+              "velocity_mae": [
+                0.0882531092793215,
+                0.03693819274303678,
+                0.14753335621207952
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006786160899784776,
+              "velocity_mae": [
+                0.10905203220318072,
+                0.05758943094406277,
+                0.07691077567869797
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0003544620676612897,
+              "velocity_mae": [
+                0.05923667980823666,
+                0.04949512949679047,
+                0.07001755759119987
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 3,
+      "schedule": "smooth_mixed",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 28,
+          "terminal": {
+            "terminated": true,
+            "truncated": false,
+            "window": 28,
+            "tick": 2,
+            "scored_time_s": 5.66,
+            "control_step": 343
+          },
+          "velocity_mae": [
+            0.10826198569182972,
+            0.3679703500321401,
+            0.4381722020460594
+          ],
+          "weighted_window_loss": 0.016746447023823354,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00041872239391147094,
+              "velocity_mae": [
+                0.03354797721840441,
+                0.04879805172095075,
+                0.08015092549612746
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0032914191424122624,
+              "velocity_mae": [
+                0.02185355257097399,
+                0.20831026835367084,
+                0.21856267791008577
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.021718289742486296,
+              "velocity_mae": [
+                0.2507970992519404,
+                0.429993033176288,
+                0.7039058149825905
+              ]
+            },
+            {
+              "windows": 4,
+              "weighted_window_loss": 0.06636826660914341,
+              "velocity_mae": [
+                0.14543664176017046,
+                1.2015897437231615,
+                1.0619665775448084
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.05326130263711093,
+            0.05225550966997616,
+            0.09484357057829129
+          ],
+          "weighted_window_loss": 0.0004947827291190243,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0003092385660519763,
+              "velocity_mae": [
+                0.04876850522123277,
+                0.04167117614997551,
+                0.05287998993480869
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006120181320141509,
+              "velocity_mae": [
+                0.0193049616063945,
+                0.05486586356710177,
+                0.12522217846708372
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00046906572775331487,
+              "velocity_mae": [
+                0.06792725718696602,
+                0.07535005686804652,
+                0.07690499230420755
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005888084906566551,
+              "velocity_mae": [
+                0.07704448653385043,
+                0.037134942094780854,
+                0.1243671216070652
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 17,
+          "terminal": {
+            "terminated": true,
+            "truncated": false,
+            "window": 17,
+            "tick": 0,
+            "scored_time_s": 3.42,
+            "control_step": 231
+          },
+          "velocity_mae": [
+            0.05835701999090174,
+            0.25137067755328163,
+            0.22580856210826075
+          ],
+          "weighted_window_loss": 0.007846100227370742,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00041078326437829195,
+              "velocity_mae": [
+                0.046936970902606845,
+                0.0336859767412534,
+                0.08425514795817435
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0062607673410282495,
+              "velocity_mae": [
+                0.04071349772857502,
+                0.30625132843852043,
+                0.24241034348960966
+              ]
+            },
+            {
+              "windows": 1,
+              "weighted_window_loss": 0.08001129902205027,
+              "velocity_mae": [
+                0.2908655907958746,
+                1.553803076967597,
+                1.2254216242581606
+              ]
+            },
+            {
+              "windows": 0,
+              "weighted_window_loss": null,
+              "velocity_mae": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "schedule": "mixed_steps",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.06879801849208889,
+            0.07512402815336827,
+            0.1387979998253286
+          ],
+          "weighted_window_loss": 0.0008691457076515238,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0004834083357741026,
+              "velocity_mae": [
+                0.05967206787317991,
+                0.07142569753341377,
+                0.09349137311801314
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0008888627860934858,
+              "velocity_mae": [
+                0.07008461048826575,
+                0.11818848317489028,
+                0.12075753882527351
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00041751306950271597,
+              "velocity_mae": [
+                0.07504201494157314,
+                0.04410563386045396,
+                0.09228063048794866
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.001686798639235791,
+              "velocity_mae": [
+                0.07039338066533674,
+                0.06677629804471508,
+                0.24866245687007904
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.07162733430050139,
+            0.06577119722351199,
+            0.12522761157015339
+          ],
+          "weighted_window_loss": 0.0007890328689895507,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005212237017586708,
+              "velocity_mae": [
+                0.07217769045382738,
+                0.05227527464739978,
+                0.08949845097959042
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006128818675755177,
+              "velocity_mae": [
+                0.06978891440667212,
+                0.09812245785724372,
+                0.08847011253237724
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0003514726578611937,
+              "velocity_mae": [
+                0.07197217317298055,
+                0.04353022202849388,
+                0.08073884062469006
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0016705532487628204,
+              "velocity_mae": [
+                0.0725705591685255,
+                0.06915683436091058,
+                0.24220304214395583
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.05346558802557411,
+            0.07059953322823276,
+            0.12403480970533565
+          ],
+          "weighted_window_loss": 0.0007637943073366875,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0004974762071517326,
+              "velocity_mae": [
+                0.032183320727199316,
+                0.06945529021322727,
+                0.09979201015084982
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006993258501548545,
+              "velocity_mae": [
+                0.06147383595816791,
+                0.09694415144622326,
+                0.09461767971515656
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00025254033246486563,
+              "velocity_mae": [
+                0.04365233238786459,
+                0.05259086610749364,
+                0.062041369965299964
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0016058348395752977,
+              "velocity_mae": [
+                0.07655286302906461,
+                0.06340782514598686,
+                0.23968817899003625
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "schedule": "reverse_transitions",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08781188880675472,
+            0.05167635554244043,
+            0.10456924297614023
+          ],
+          "weighted_window_loss": 0.0007765829739772333,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006078592605189714,
+              "velocity_mae": [
+                0.07749312906526029,
+                0.021068237256258726,
+                0.10578040644759312
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0013958852980515395,
+              "velocity_mae": [
+                0.09592868678737432,
+                0.07309575783438049,
+                0.15147562633501366
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0008226782558588471,
+              "velocity_mae": [
+                0.11964171542786062,
+                0.06357323320116848,
+                0.10350358148571104
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0002799090814795752,
+              "velocity_mae": [
+                0.058184023946523666,
+                0.048968193877954036,
+                0.057517357636243105
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.09788049555936595,
+            0.03780666695092805,
+            0.08578749359003268
+          ],
+          "weighted_window_loss": 0.0006452686727393699,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000491087823084129,
+              "velocity_mae": [
+                0.06673172087175772,
+                0.03648540121503174,
+                0.10297889995854348
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0010554736089030592,
+              "velocity_mae": [
+                0.1368026784621179,
+                0.03409539407584816,
+                0.09873236413113773
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005662266806604856,
+              "velocity_mae": [
+                0.10716433840570971,
+                0.0396555510815233,
+                0.06469606654718518
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00046828657830980564,
+              "velocity_mae": [
+                0.08082324449787848,
+                0.040990321431308985,
+                0.07674264372326434
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08934482510085218,
+            0.04771328800416086,
+            0.1309827468730873
+          ],
+          "weighted_window_loss": 0.0013671107176895844,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005068049957708233,
+              "velocity_mae": [
+                0.07805487141013145,
+                0.0204234488774091,
+                0.08889703685781569
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.003778803456845943,
+              "velocity_mae": [
+                0.10997203702572733,
+                0.07545873959315941,
+                0.2551909501198679
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0009121668631938733,
+              "velocity_mae": [
+                0.10912538302363828,
+                0.053286938928067684,
+                0.12328497265116312
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00027066755494769814,
+              "velocity_mae": [
+                0.06022700894391164,
+                0.04168402461800724,
+                0.0565580278635025
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "schedule": "smooth_mixed",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 17,
+          "terminal": {
+            "terminated": true,
+            "truncated": false,
+            "window": 17,
+            "tick": 8,
+            "scored_time_s": 3.58,
+            "control_step": 239
+          },
+          "velocity_mae": [
+            0.05844254178501775,
+            0.21313194644308703,
+            0.1571816427167505
+          ],
+          "weighted_window_loss": 0.004473651598722857,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0002806847047917843,
+              "velocity_mae": [
+                0.05790993687696755,
+                0.03772834941628389,
+                0.07593168702442199
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0041812940026636925,
+              "velocity_mae": [
+                0.03240698297304334,
+                0.2534634806215763,
+                0.1930436874681618
+              ]
+            },
+            {
+              "windows": 1,
+              "weighted_window_loss": 0.040356247518644764,
+              "velocity_mae": [
+                0.27098785154521465,
+                1.293708449229598,
+                0.5202849302440882
+              ]
+            },
+            {
+              "windows": 0,
+              "weighted_window_loss": null,
+              "velocity_mae": null
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.06821332237223032,
+            0.08513801091794448,
+            0.1469037172392973
+          ],
+          "weighted_window_loss": 0.0016920020280610597,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000307881549794986,
+              "velocity_mae": [
+                0.06135224364697933,
+                0.03608079678087961,
+                0.07159969303756952
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0012757296385650743,
+              "velocity_mae": [
+                0.023117937807910494,
+                0.12248367420397699,
+                0.14812531881034374
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.004847976651936694,
+              "velocity_mae": [
+                0.12433903946657665,
+                0.14594636479159817,
+                0.28316908278839037
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0003364202719474844,
+              "velocity_mae": [
+                0.06404406856745481,
+                0.03604120789532317,
+                0.08472077432088554
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 18,
+          "terminal": {
+            "terminated": true,
+            "truncated": false,
+            "window": 18,
+            "tick": 1,
+            "scored_time_s": 3.64,
+            "control_step": 242
+          },
+          "velocity_mae": [
+            0.0800507582931055,
+            0.268728569499217,
+            0.24717634783074674
+          ],
+          "weighted_window_loss": 0.008491734080848266,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000211547787037654,
+              "velocity_mae": [
+                0.05361426738090813,
+                0.033071731304517016,
+                0.05302101213601418
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.005927343337362788,
+              "velocity_mae": [
+                0.0552211026661098,
+                0.26892956579104066,
+                0.24961997987702486
+              ]
+            },
+            {
+              "windows": 2,
+              "weighted_window_loss": 0.05187004223003264,
+              "velocity_mae": [
+                0.28511534444987774,
+                1.210551937110722,
+                1.0140231624245644
+              ]
+            },
+            {
+              "windows": 0,
+              "weighted_window_loss": null,
+              "velocity_mae": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 11,
+      "schedule": "mixed_steps",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.0656083633293747,
+            0.07058567920466885,
+            0.1377843364753062
+          ],
+          "weighted_window_loss": 0.0009043868310793604,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0008329420521978906,
+              "velocity_mae": [
+                0.05513699259608984,
+                0.061043669702485204,
+                0.1308234388125129
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000599094514360291,
+              "velocity_mae": [
+                0.06684581865556538,
+                0.09706925309728831,
+                0.0865553691983223
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0003811950861480748,
+              "velocity_mae": [
+                0.07194701815024018,
+                0.05732152203563601,
+                0.08002080139704049
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0018043156716111845,
+              "velocity_mae": [
+                0.06850362391560338,
+                0.06690827198326588,
+                0.2537377364933491
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.06619328498345567,
+            0.05884653797693318,
+            0.12282243806112092
+          ],
+          "weighted_window_loss": 0.0008579051409988433,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0007115904909914055,
+              "velocity_mae": [
+                0.07566570769995451,
+                0.049044592306017876,
+                0.11587113403948024
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00048665268708376777,
+              "velocity_mae": [
+                0.06049048504792154,
+                0.07709036144660786,
+                0.0820893025957048
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00018935663745340626,
+              "velocity_mae": [
+                0.07035562535747886,
+                0.03802621067734435,
+                0.023918015649542212
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0020440207484667934,
+              "velocity_mae": [
+                0.05826132182846777,
+                0.07122498747776262,
+                0.26941129995975643
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.058206904457165365,
+            0.0689203212823486,
+            0.13317282850039192
+          ],
+          "weighted_window_loss": 0.000821906610258802,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0006075319928149649,
+              "velocity_mae": [
+                0.044331103563308716,
+                0.06401685648597777,
+                0.11528058385010809
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0009403763313534343,
+              "velocity_mae": [
+                0.05964579642750323,
+                0.1143500569742173,
+                0.12734277755953372
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0002713643359269365,
+              "velocity_mae": [
+                0.06031197030097246,
+                0.03239649027818814,
+                0.06798169808462262
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0014683537809398722,
+              "velocity_mae": [
+                0.06853874753687705,
+                0.06491788139101118,
+                0.22208625450730324
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 11,
+      "schedule": "reverse_transitions",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08930238225730136,
+            0.049806189235823695,
+            0.09895191320538288
+          ],
+          "weighted_window_loss": 0.0007243691907645219,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00038343157736937317,
+              "velocity_mae": [
+                0.06721203069901094,
+                0.02349675982259214,
+                0.08416929398663342
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0012580340020720954,
+              "velocity_mae": [
+                0.11536222416907549,
+                0.06024643880664371,
+                0.13081265380606055
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0009891418556494406,
+              "velocity_mae": [
+                0.12266765785170719,
+                0.07036626135231927,
+                0.1260644603462424
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00026686932796717846,
+              "velocity_mae": [
+                0.051967616309411824,
+                0.04511529696173966,
+                0.05476124468259513
+              ]
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08654443915474985,
+            0.03710029064677656,
+            0.08557090266208434
+          ],
+          "weighted_window_loss": 0.000624513294585089,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005012911397563355,
+              "velocity_mae": [
+                0.05572154244873673,
+                0.03190968884155154,
+                0.0956047579393271
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0010868388572414984,
+              "velocity_mae": [
+                0.12109484159736894,
+                0.049447898054495454,
+                0.10811487096361816
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005917969199277404,
+              "velocity_mae": [
+                0.09074966110347304,
+                0.030032360227778554,
+                0.09447089396417141
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0003181262614147819,
+              "velocity_mae": [
+                0.0786117114694207,
+                0.03701121546328068,
+                0.044093087781220675
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.08976881434136885,
+            0.049544422272447264,
+            0.14069412995013408
+          ],
+          "weighted_window_loss": 0.0013145670918646357,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000479831959739455,
+              "velocity_mae": [
+                0.06823000323493034,
+                0.021265969844534993,
+                0.10109230264788494
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0034063433903224675,
+              "velocity_mae": [
+                0.11998536698229145,
+                0.07154908984375652,
+                0.25218147318810225
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0010851557005112185,
+              "velocity_mae": [
+                0.11881099955644459,
+                0.0648564554285258,
+                0.14260647090850398
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00028693731688540113,
+              "velocity_mae": [
+                0.052048887591809034,
+                0.04050617397297174,
+                0.06689627305604517
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 11,
+      "schedule": "smooth_mixed",
+      "arms": {
+        "oat": {
+          "prescribed_windows": 32,
+          "windows": 22,
+          "terminal": {
+            "terminated": true,
+            "truncated": false,
+            "window": 22,
+            "tick": 5,
+            "scored_time_s": 4.5200000000000005,
+            "control_step": 286
+          },
+          "velocity_mae": [
+            0.08652204282539473,
+            0.34485509121705865,
+            0.3153900047924584
+          ],
+          "weighted_window_loss": 0.011277712474655519,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000261083146729486,
+              "velocity_mae": [
+                0.04697984433732927,
+                0.042812691826839,
+                0.06033960482454859
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.003574379697014906,
+              "velocity_mae": [
+                0.03134501283057034,
+                0.28784406604245305,
+                0.12959743035025895
+              ]
+            },
+            {
+              "windows": 6,
+              "weighted_window_loss": 0.03623766194874438,
+              "velocity_mae": [
+                0.21281434746924788,
+                0.8235929906368256,
+                0.9031806373392707
+              ]
+            },
+            {
+              "windows": 0,
+              "weighted_window_loss": null,
+              "velocity_mae": null
+            }
+          ]
+        },
+        "sttt": {
+          "prescribed_windows": 32,
+          "windows": 32,
+          "terminal": null,
+          "velocity_mae": [
+            0.058029217580042314,
+            0.05438949408926419,
+            0.10874946244086914
+          ],
+          "weighted_window_loss": 0.0005355327467218606,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00033406033396204076,
+              "velocity_mae": [
+                0.06246154196560383,
+                0.04057003417983651,
+                0.0691998825641349
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0005355841295114559,
+              "velocity_mae": [
+                0.019320189021527767,
+                0.06130199122708291,
+                0.13587909954367206
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.000830047180680803,
+              "velocity_mae": [
+                0.08160495359334163,
+                0.07302674297534395,
+                0.13271327184384063
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00044243934273314274,
+              "velocity_mae": [
+                0.06873018573969603,
+                0.04265920797479339,
+                0.09720559581182897
+              ]
+            }
+          ]
+        },
+        "direct": {
+          "prescribed_windows": 32,
+          "windows": 22,
+          "terminal": {
+            "terminated": true,
+            "truncated": false,
+            "window": 22,
+            "tick": 3,
+            "scored_time_s": 4.48,
+            "control_step": 284
+          },
+          "velocity_mae": [
+            0.058769270915284076,
+            0.35336197988892143,
+            0.3549945571524983
+          ],
+          "weighted_window_loss": 0.013208662089975037,
+          "by_knot": [
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.00025799934515043197,
+              "velocity_mae": [
+                0.05294758593663573,
+                0.03886601538397372,
+                0.0648477781942347
+              ]
+            },
+            {
+              "windows": 8,
+              "weighted_window_loss": 0.0024415620569478904,
+              "velocity_mae": [
+                0.026061281969305128,
+                0.23664237465709448,
+                0.11307203560136259
+              ]
+            },
+            {
+              "windows": 6,
+              "weighted_window_loss": 0.04483234579377737,
+              "velocity_mae": [
+                0.11014216948145379,
+                0.9283160728712877,
+                1.0644202911650307
+              ]
+            },
+            {
+              "windows": 0,
+              "weighted_window_loss": null,
+              "velocity_mae": null
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "common_completed_case_ids": [
+    [
+      3,
+      "mixed_steps"
+    ],
+    [
+      3,
+      "reverse_transitions"
+    ],
+    [
+      7,
+      "mixed_steps"
+    ],
+    [
+      7,
+      "reverse_transitions"
+    ],
+    [
+      11,
+      "mixed_steps"
+    ],
+    [
+      11,
+      "reverse_transitions"
+    ]
+  ],
+  "all_nine_full_horizon_aggregate": null,
+  "note": "Conditional complete-case scores accompany, not replace, all nine original outcomes. No imputation or unequal-duration pooling.",
+  "common_completed_cases": {
+    "overall": {
+      "metrics": {
+        "oat": {
+          "windows": 192,
+          "weighted_window_loss": 0.0008655714605311144,
+          "velocity_mae": [
+            0.07726332286741429,
+            0.061926275153988776,
+            0.12659616557963696
+          ]
+        },
+        "sttt": {
+          "windows": 192,
+          "weighted_window_loss": 0.000726116394977078,
+          "velocity_mae": [
+            0.07987337261207965,
+            0.04914704500189752,
+            0.11078234394460651
+          ]
+        },
+        "direct": {
+          "windows": 192,
+          "weighted_window_loss": 0.0009762369152349516,
+          "velocity_mae": [
+            0.07139730737852308,
+            0.057350767398247626,
+            0.1297389320499557
+          ]
+        }
+      },
+      "differences": {
+        "sttt_minus_oat": {
+          "weighted_window_loss": -0.0001394550655540364,
+          "relative_loss_change_percent": -16.111328978946094,
+          "velocity_mae": [
+            0.0026100497446653603,
+            -0.012779230152091259,
+            -0.01581382163503045
+          ]
+        },
+        "direct_minus_oat": {
+          "weighted_window_loss": 0.00011066545470383722,
+          "relative_loss_change_percent": 12.785247636969554,
+          "velocity_mae": [
+            -0.0058660154888912075,
+            -0.00457550775574115,
+            0.0031427664703187475
+          ]
+        },
+        "direct_minus_sttt": {
+          "weighted_window_loss": 0.0002501205202578736,
+          "relative_loss_change_percent": 34.446339731217535,
+          "velocity_mae": [
+            -0.008476065233556568,
+            0.008203722396350109,
+            0.018956588105349198
+          ]
+        }
+      }
+    },
+    "by_seed": {
+      "3": {
+        "metrics": {
+          "oat": {
+            "windows": 64,
+            "weighted_window_loss": 0.0009594720298570235,
+            "velocity_mae": [
+              0.07602964215948305,
+              0.06218269939381571,
+              0.13973675049783196
+            ]
+          },
+          "sttt": {
+            "windows": 64,
+            "weighted_window_loss": 0.0007199891962748073,
+            "velocity_mae": [
+              0.0784973408372025,
+              0.04767878860661767,
+              0.12264280889212387
+            ]
+          },
+          "direct": {
+            "windows": 64,
+            "weighted_window_loss": 0.00079502138213,
+            "velocity_mae": [
+              0.068798856173089,
+              0.05366351980114814,
+              0.12477453863539267
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00023948283358221623,
+            "relative_loss_change_percent": -24.95985564247276,
+            "velocity_mae": [
+              0.0024676986777194543,
+              -0.014503910787198038,
+              -0.017093941605708096
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0001644506477270235,
+            "relative_loss_change_percent": -17.13970210799467,
+            "velocity_mae": [
+              -0.007230785986394039,
+              -0.00851917959266757,
+              -0.01496221186243929
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 7.503218585519272e-05,
+            "relative_loss_change_percent": 10.42129329765029,
+            "velocity_mae": [
+              -0.009698484664113494,
+              0.005984731194530468,
+              0.0021317297432688065
+            ]
+          }
+        }
+      },
+      "7": {
+        "metrics": {
+          "oat": {
+            "windows": 64,
+            "weighted_window_loss": 0.0008228643408143786,
+            "velocity_mae": [
+              0.0783049536494218,
+              0.06340019184790435,
+              0.12168362140073441
+            ]
+          },
+          "sttt": {
+            "windows": 64,
+            "weighted_window_loss": 0.0007171507708644602,
+            "velocity_mae": [
+              0.08475391492993367,
+              0.05178893208722002,
+              0.10550755258009303
+            ]
+          },
+          "direct": {
+            "windows": 64,
+            "weighted_window_loss": 0.001065452512513136,
+            "velocity_mae": [
+              0.07140520656321314,
+              0.05915641061619681,
+              0.12750877828921148
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00010571356994991843,
+            "relative_loss_change_percent": -12.847022857412316,
+            "velocity_mae": [
+              0.006448961280511867,
+              -0.011611259760684334,
+              -0.016176068820641376
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 0.0002425881716987574,
+            "relative_loss_change_percent": 29.480943536655246,
+            "velocity_mae": [
+              -0.006899747086208663,
+              -0.004243781231707544,
+              0.005825156888477068
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0003483017416486758,
+            "relative_loss_change_percent": 48.567435997988206,
+            "velocity_mae": [
+              -0.01334870836672053,
+              0.00736747852897679,
+              0.022001225709118444
+            ]
+          }
+        }
+      },
+      "11": {
+        "metrics": {
+          "oat": {
+            "windows": 64,
+            "weighted_window_loss": 0.0008143780109219411,
+            "velocity_mae": [
+              0.07745537279333803,
+              0.06019593422024627,
+              0.11836812484034454
+            ]
+          },
+          "sttt": {
+            "windows": 64,
+            "weighted_window_loss": 0.0007412092177919662,
+            "velocity_mae": [
+              0.07636886206910276,
+              0.04797341431185487,
+              0.10419667036160263
+            ]
+          },
+          "direct": {
+            "windows": 64,
+            "weighted_window_loss": 0.0010682368510617187,
+            "velocity_mae": [
+              0.07398785939926711,
+              0.05923237177739793,
+              0.136933479225263
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -7.316879312997497e-05,
+            "relative_loss_change_percent": -8.98462288380577,
+            "velocity_mae": [
+              -0.0010865107242352678,
+              -0.012222519908391405,
+              -0.014171454478741907
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 0.00025385884013977755,
+            "relative_loss_change_percent": 31.172113777039367,
+            "velocity_mae": [
+              -0.00346751339407092,
+              -0.0009635624428483425,
+              0.018565354384918464
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0003270276332697525,
+            "relative_loss_change_percent": 44.12082653855214,
+            "velocity_mae": [
+              -0.0023810026698356523,
+              0.011258957465543062,
+              0.03273680886366037
+            ]
+          }
+        }
+      }
+    },
+    "by_schedule": {
+      "mixed_steps": {
+        "metrics": {
+          "oat": {
+            "windows": 96,
+            "weighted_window_loss": 0.0009862393770999917,
+            "velocity_mae": [
+              0.0685203558835686,
+              0.07269938795313162,
+              0.14927633235250445
+            ]
+          },
+          "sttt": {
+            "windows": 96,
+            "weighted_window_loss": 0.0008111131854118724,
+            "velocity_mae": [
+              0.0696824896446439,
+              0.06177291404280064,
+              0.12804722086002585
+            ]
+          },
+          "direct": {
+            "windows": 96,
+            "weighted_window_loss": 0.000837102452913838,
+            "velocity_mae": [
+              0.0571948522300166,
+              0.06784857211035462,
+              0.13503511104014856
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00017512619168811932,
+            "relative_loss_change_percent": -17.756966082927327,
+            "velocity_mae": [
+              0.0011621337610752958,
+              -0.010926473910330976,
+              -0.02122911149247861
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00014913692418615373,
+            "relative_loss_change_percent": -15.121777496320066,
+            "velocity_mae": [
+              -0.011325503653551998,
+              -0.004850815842776995,
+              -0.01424122131235589
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 2.598926750196559e-05,
+            "relative_loss_change_percent": 3.2041480732147853,
+            "velocity_mae": [
+              -0.012487637414627294,
+              0.006075658067553981,
+              0.006987890180122719
+            ]
+          }
+        }
+      },
+      "reverse_transitions": {
+        "metrics": {
+          "oat": {
+            "windows": 96,
+            "weighted_window_loss": 0.000744903543962237,
+            "velocity_mae": [
+              0.08600628985125998,
+              0.05115316235484594,
+              0.1039159988067695
+            ]
+          },
+          "sttt": {
+            "windows": 96,
+            "weighted_window_loss": 0.0006411196045422833,
+            "velocity_mae": [
+              0.0900642555795154,
+              0.03652117596099439,
+              0.09351746702918717
+            ]
+          },
+          "direct": {
+            "windows": 96,
+            "weighted_window_loss": 0.0011153713775560652,
+            "velocity_mae": [
+              0.08559976252702957,
+              0.04685296268614062,
+              0.12444275305976286
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.0001037839394199537,
+            "relative_loss_change_percent": -13.932533985261186,
+            "velocity_mae": [
+              0.004057965728255425,
+              -0.014631986393851548,
+              -0.01039853177758232
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 0.00037046783359382816,
+            "relative_loss_change_percent": 49.73366506262844,
+            "velocity_mae": [
+              -0.00040652732423041016,
+              -0.004300199668705318,
+              0.02052675425299337
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.00047425177301378186,
+            "relative_loss_change_percent": 73.97243348257399,
+            "velocity_mae": [
+              -0.004464493052485835,
+              0.01033178672514623,
+              0.03092528603057569
+            ]
+          }
+        }
+      }
+    },
+    "by_seed_schedule": [
+      {
+        "seed": 3,
+        "schedule": "mixed_steps",
+        "metrics": {
+          "oat": {
+            "windows": 32,
+            "weighted_window_loss": 0.001185185592569091,
+            "velocity_mae": [
+              0.07115468582924223,
+              0.07238845650135772,
+              0.17124666075687855
+            ]
+          },
+          "sttt": {
+            "windows": 32,
+            "weighted_window_loss": 0.0007864015462472234,
+            "velocity_mae": [
+              0.07122684964997461,
+              0.06070100692795677,
+              0.13609161294880323
+            ]
+          },
+          "direct": {
+            "windows": 32,
+            "weighted_window_loss": 0.0009256064411460247,
+            "velocity_mae": [
+              0.05991206420731032,
+              0.06402586182048253,
+              0.14789769491471816
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.0003987840463218677,
+            "relative_loss_change_percent": -33.647392342783675,
+            "velocity_mae": [
+              7.216382073238492e-05,
+              -0.011687449573400954,
+              -0.035155047808075324
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0002595791514230664,
+            "relative_loss_change_percent": -21.90198337294874,
+            "velocity_mae": [
+              -0.011242621621931903,
+              -0.00836259468087519,
+              -0.023348965842160396
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0001392048948988013,
+            "relative_loss_change_percent": 17.70150320317898,
+            "velocity_mae": [
+              -0.011314785442664288,
+              0.0033248548925257637,
+              0.011806081965914927
+            ]
+          }
+        }
+      },
+      {
+        "seed": 3,
+        "schedule": "reverse_transitions",
+        "metrics": {
+          "oat": {
+            "windows": 32,
+            "weighted_window_loss": 0.0007337584671449559,
+            "velocity_mae": [
+              0.08090459848972387,
+              0.0519769422862737,
+              0.10822684023878537
+            ]
+          },
+          "sttt": {
+            "windows": 32,
+            "weighted_window_loss": 0.0006535768463023911,
+            "velocity_mae": [
+              0.08576783202443039,
+              0.034656570285278576,
+              0.1091940048354445
+            ]
+          },
+          "direct": {
+            "windows": 32,
+            "weighted_window_loss": 0.0006644363231139754,
+            "velocity_mae": [
+              0.07768564813886769,
+              0.04330117778181375,
+              0.10165138235606719
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -8.018162084256477e-05,
+            "relative_loss_change_percent": -10.927522397738098,
+            "velocity_mae": [
+              0.004863233534706524,
+              -0.01732037200099512,
+              0.0009671645966591313
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -6.932214403098053e-05,
+            "relative_loss_change_percent": -9.447542636299932,
+            "velocity_mae": [
+              -0.0032189503508561756,
+              -0.008675764504459949,
+              -0.006575457882718183
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 1.0859476811584247e-05,
+            "relative_loss_change_percent": 1.6615455203197182,
+            "velocity_mae": [
+              -0.0080821838855627,
+              0.008644607496535173,
+              -0.0075426224793773144
+            ]
+          }
+        }
+      },
+      {
+        "seed": 7,
+        "schedule": "mixed_steps",
+        "metrics": {
+          "oat": {
+            "windows": 32,
+            "weighted_window_loss": 0.0008691457076515238,
+            "velocity_mae": [
+              0.06879801849208889,
+              0.07512402815336827,
+              0.1387979998253286
+            ]
+          },
+          "sttt": {
+            "windows": 32,
+            "weighted_window_loss": 0.0007890328689895507,
+            "velocity_mae": [
+              0.07162733430050139,
+              0.06577119722351199,
+              0.12522761157015339
+            ]
+          },
+          "direct": {
+            "windows": 32,
+            "weighted_window_loss": 0.0007637943073366875,
+            "velocity_mae": [
+              0.05346558802557411,
+              0.07059953322823276,
+              0.12403480970533565
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -8.011283866197311e-05,
+            "relative_loss_change_percent": -9.217423264787449,
+            "velocity_mae": [
+              0.0028293158084125025,
+              -0.009352830929856282,
+              -0.013570388255175203
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00010535140031483635,
+            "relative_loss_change_percent": -12.121258770235565,
+            "velocity_mae": [
+              -0.01533243046651478,
+              -0.004524494925135514,
+              -0.014763190119992942
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.5238561652863234e-05,
+            "relative_loss_change_percent": -3.1986705047134745,
+            "velocity_mae": [
+              -0.018161746274927282,
+              0.004828336004720768,
+              -0.0011928018648177385
+            ]
+          }
+        }
+      },
+      {
+        "seed": 7,
+        "schedule": "reverse_transitions",
+        "metrics": {
+          "oat": {
+            "windows": 32,
+            "weighted_window_loss": 0.0007765829739772333,
+            "velocity_mae": [
+              0.08781188880675472,
+              0.05167635554244043,
+              0.10456924297614023
+            ]
+          },
+          "sttt": {
+            "windows": 32,
+            "weighted_window_loss": 0.0006452686727393699,
+            "velocity_mae": [
+              0.09788049555936595,
+              0.03780666695092805,
+              0.08578749359003268
+            ]
+          },
+          "direct": {
+            "windows": 32,
+            "weighted_window_loss": 0.0013671107176895844,
+            "velocity_mae": [
+              0.08934482510085218,
+              0.04771328800416086,
+              0.1309827468730873
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00013131430123786343,
+            "relative_loss_change_percent": -16.909242880428266,
+            "velocity_mae": [
+              0.010068606752611231,
+              -0.013869688591512386,
+              -0.01878174938610755
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 0.000590527743712351,
+            "relative_loss_change_percent": 76.0418092464725,
+            "velocity_mae": [
+              0.0015329362940974534,
+              -0.003963067538279574,
+              0.026413503896947077
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0007218420449502144,
+            "relative_loss_change_percent": 111.8668975336686,
+            "velocity_mae": [
+              -0.008535670458513778,
+              0.009906621053232811,
+              0.045195253283054626
+            ]
+          }
+        }
+      },
+      {
+        "seed": 11,
+        "schedule": "mixed_steps",
+        "metrics": {
+          "oat": {
+            "windows": 32,
+            "weighted_window_loss": 0.0009043868310793604,
+            "velocity_mae": [
+              0.0656083633293747,
+              0.07058567920466885,
+              0.1377843364753062
+            ]
+          },
+          "sttt": {
+            "windows": 32,
+            "weighted_window_loss": 0.0008579051409988433,
+            "velocity_mae": [
+              0.06619328498345567,
+              0.05884653797693318,
+              0.12282243806112092
+            ]
+          },
+          "direct": {
+            "windows": 32,
+            "weighted_window_loss": 0.000821906610258802,
+            "velocity_mae": [
+              0.058206904457165365,
+              0.0689203212823486,
+              0.13317282850039192
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -4.648169008051705e-05,
+            "relative_loss_change_percent": -5.13958059573274,
+            "velocity_mae": [
+              0.0005849216540809721,
+              -0.011739141227735672,
+              -0.01496189841418527
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -8.248022082055835e-05,
+            "relative_loss_change_percent": -9.120015682019666,
+            "velocity_mae": [
+              -0.007401458872209332,
+              -0.0016653579223202541,
+              -0.004611507974914275
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -3.59985307400413e-05,
+            "relative_loss_change_percent": -4.1960968666219784,
+            "velocity_mae": [
+              -0.007986380526290304,
+              0.010073783305415418,
+              0.010350390439270996
+            ]
+          }
+        }
+      },
+      {
+        "seed": 11,
+        "schedule": "reverse_transitions",
+        "metrics": {
+          "oat": {
+            "windows": 32,
+            "weighted_window_loss": 0.0007243691907645219,
+            "velocity_mae": [
+              0.08930238225730136,
+              0.049806189235823695,
+              0.09895191320538288
+            ]
+          },
+          "sttt": {
+            "windows": 32,
+            "weighted_window_loss": 0.000624513294585089,
+            "velocity_mae": [
+              0.08654443915474985,
+              0.03710029064677656,
+              0.08557090266208434
+            ]
+          },
+          "direct": {
+            "windows": 32,
+            "weighted_window_loss": 0.0013145670918646357,
+            "velocity_mae": [
+              0.08976881434136885,
+              0.049544422272447264,
+              0.14069412995013408
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -9.98558961794329e-05,
+            "relative_loss_change_percent": -13.785221328096775,
+            "velocity_mae": [
+              -0.0027579431025515078,
+              -0.012705898589047138,
+              -0.013381010543298544
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 0.0005901979011001138,
+            "relative_loss_change_percent": 81.47749912958066,
+            "velocity_mae": [
+              0.0004664320840674918,
+              -0.0002617669633764308,
+              0.041742216744751204
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0006900537972795467,
+            "relative_loss_change_percent": 110.49465291815785,
+            "velocity_mae": [
+              0.0032243751866189996,
+              0.012444131625670707,
+              0.05512322728804975
+            ]
+          }
+        }
+      }
+    ],
+    "by_command": [
+      {
+        "schedule": "mixed_steps",
+        "knot": 0,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0007536397285540508,
+            "velocity_mae": [
+              0.05888324075688919,
+              0.06396145327016711,
+              0.11976852091417338
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.00060767631745835,
+            "velocity_mae": [
+              0.07413504334787528,
+              0.04502680113849541,
+              0.11047404560182865
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005832404228033552,
+            "velocity_mae": [
+              0.04398950298006336,
+              0.06160896077441672,
+              0.11083055491326377
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00014596341109570081,
+            "relative_loss_change_percent": -19.36779678212417,
+            "velocity_mae": [
+              0.015251802590986095,
+              -0.018934652131671705,
+              -0.00929447531234473
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0001703993057506956,
+            "relative_loss_change_percent": -22.61018087218243,
+            "velocity_mae": [
+              -0.01489373777682583,
+              -0.00235249249575039,
+              -0.008937966000909611
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.4435894654994787e-05,
+            "relative_loss_change_percent": -4.021202398869139,
+            "velocity_mae": [
+              -0.030145540367811925,
+              0.016582159635921315,
+              0.00035650931143511866
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "mixed_steps",
+        "knot": 1,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0008442499795911733,
+            "velocity_mae": [
+              0.06834026232051353,
+              0.1088739088542449,
+              0.11447247156562905
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0006260502457103009,
+            "velocity_mae": [
+              0.06739578171012302,
+              0.08842368154243256,
+              0.09654379760225613
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0008783792611198128,
+            "velocity_mae": [
+              0.05862060274618367,
+              0.10269716230444222,
+              0.12823349563404918
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.0002181997338808724,
+            "relative_loss_change_percent": -25.845394036791713,
+            "velocity_mae": [
+              -0.0009444806103905135,
+              -0.02045022731181234,
+              -0.017928673963372915
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 3.4129281528639524e-05,
+            "relative_loss_change_percent": 4.042556393684071,
+            "velocity_mae": [
+              -0.00971965957432986,
+              -0.006176746549802686,
+              0.013761024068420127
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0002523290154095119,
+            "relative_loss_change_percent": 40.30491436405808,
+            "velocity_mae": [
+              -0.008775178963939347,
+              0.014273480762009655,
+              0.03168969803179304
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "mixed_steps",
+        "knot": 2,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.00045560650182509477,
+            "velocity_mae": [
+              0.06969476429124673,
+              0.04737456367971996,
+              0.10159819289886703
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0003474110082259598,
+            "velocity_mae": [
+              0.06664199288934469,
+              0.041565325615617134,
+              0.07047860301099718
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.00025352258657111666,
+            "velocity_mae": [
+              0.05198576720431447,
+              0.043746158480644226,
+              0.06310167411963145
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00010819549359913498,
+            "relative_loss_change_percent": -23.747574533225325,
+            "velocity_mae": [
+              -0.0030527714019020352,
+              -0.0058092380641028285,
+              -0.03111958988786985
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0002020839152539781,
+            "relative_loss_change_percent": -44.354923479901785,
+            "velocity_mae": [
+              -0.017708997086932257,
+              -0.0036284051990757363,
+              -0.03849651877923557
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -9.388842165484313e-05,
+            "relative_loss_change_percent": -27.02517175097028,
+            "velocity_mae": [
+              -0.014656225685030222,
+              0.0021808328650270922,
+              -0.007376928891365722
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "mixed_steps",
+        "knot": 3,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0018914612984296485,
+            "velocity_mae": [
+              0.07716315616562497,
+              0.07058762600839448,
+              0.26126614403134835
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0016633151702528791,
+            "velocity_mae": [
+              0.07055714063123257,
+              0.07207584787465748,
+              0.23469243722502142
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0016332675411610674,
+            "velocity_mae": [
+              0.07418353598950489,
+              0.06334200688191534,
+              0.2379747194936499
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00022814612817676936,
+            "relative_loss_change_percent": -12.061897770056596,
+            "velocity_mae": [
+              -0.006606015534392398,
+              0.0014882218662630037,
+              -0.026573706806326924
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00025819375726858105,
+            "relative_loss_change_percent": -13.650491156384836,
+            "velocity_mae": [
+              -0.002979620176120079,
+              -0.007245619126479141,
+              -0.023291424537698446
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -3.004762909181169e-05,
+            "relative_loss_change_percent": -1.8064904131935178,
+            "velocity_mae": [
+              0.003626395358272319,
+              -0.008733840992742145,
+              0.003282282268628478
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "reverse_transitions",
+        "knot": 0,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005986099890918505,
+            "velocity_mae": [
+              0.07003248581895605,
+              0.027225528998921316,
+              0.11056482869510849
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005233646337708438,
+            "velocity_mae": [
+              0.06209558176730449,
+              0.030170012032613158,
+              0.10598120162740088
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005103064593006183,
+            "velocity_mae": [
+              0.06682854863659789,
+              0.02362379222176969,
+              0.10071105981599733
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -7.524535532100671e-05,
+            "relative_loss_change_percent": -12.570013312868566,
+            "velocity_mae": [
+              -0.00793690405165156,
+              0.002944483033691842,
+              -0.00458362706770761
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -8.830352979123212e-05,
+            "relative_loss_change_percent": -14.751429378115988,
+            "velocity_mae": [
+              -0.0032039371823581603,
+              -0.0036017367771516255,
+              -0.009853768879111158
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -1.3058174470225413e-05,
+            "relative_loss_change_percent": -2.4950433460016685,
+            "velocity_mae": [
+              0.004732966869293399,
+              -0.006546219810843468,
+              -0.0052701418114035475
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "reverse_transitions",
+        "knot": 1,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0011849383800783323,
+            "velocity_mae": [
+              0.0976323640740399,
+              0.06030346958141308,
+              0.13442184048471972
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0010629256579081012,
+            "velocity_mae": [
+              0.12171601701993495,
+              0.04222978246010219,
+              0.11503434468371172
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.002755177186530989,
+            "velocity_mae": [
+              0.1060701710957801,
+              0.0613153407266509,
+              0.21830192650668323
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00012201272217023107,
+            "relative_loss_change_percent": -10.296967692291748,
+            "velocity_mae": [
+              0.024083652945895054,
+              -0.01807368712131089,
+              -0.019387495801008
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 0.0015702388064526569,
+            "relative_loss_change_percent": 132.51649476902367,
+            "velocity_mae": [
+              0.008437807021740198,
+              0.0010118711452378193,
+              0.0838800860219635
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.001692251528622888,
+            "relative_loss_change_percent": 159.2069507432285,
+            "velocity_mae": [
+              -0.015645845924154855,
+              0.01908555826654871,
+              0.10326758182297151
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "reverse_transitions",
+        "knot": 2,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0008069404732503198,
+            "velocity_mae": [
+              0.11180652780846383,
+              0.06387969828210771,
+              0.10560561374101478
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005797268961993346,
+            "velocity_mae": [
+              0.09520890436154635,
+              0.03544397438721111,
+              0.08913041441701353
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0008919795512278564,
+            "velocity_mae": [
+              0.11232947159442119,
+              0.058577608433552086,
+              0.11426740641278836
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.0002272135770509852,
+            "relative_loss_change_percent": -28.157414900231636,
+            "velocity_mae": [
+              -0.01659762344691748,
+              -0.028435723894896604,
+              -0.016475199324001252
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 8.503907797753662e-05,
+            "relative_loss_change_percent": 10.538457395128908,
+            "velocity_mae": [
+              0.0005229437859573666,
+              -0.0053020898485556245,
+              0.008661792671773583
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.0003122526550285218,
+            "relative_loss_change_percent": 53.862026598323666,
+            "velocity_mae": [
+              0.017120567232874848,
+              0.02313363404634098,
+              0.025136991995774835
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "reverse_transitions",
+        "knot": 3,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.00038912533342844543,
+            "velocity_mae": [
+              0.06455378170358017,
+              0.05320395255694166,
+              0.06507171230623499
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.000398461230290854,
+            "velocity_mae": [
+              0.08123651916927581,
+              0.03824093496405112,
+              0.06392390738862257
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0003040223131647963,
+            "velocity_mae": [
+              0.05717085878131911,
+              0.043895109362589814,
+              0.06449061950358252
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": 9.335896862408576e-06,
+            "relative_loss_change_percent": 2.3992004787129373,
+            "velocity_mae": [
+              0.016682737465695638,
+              -0.014963017592890537,
+              -0.0011478049176124189
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -8.51030202636491e-05,
+            "relative_loss_change_percent": -21.870336612072137,
+            "velocity_mae": [
+              -0.007382922922261059,
+              -0.009308843194351844,
+              -0.0005810928026524637
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -9.443891712605768e-05,
+            "relative_loss_change_percent": -23.70090486773899,
+            "velocity_mae": [
+              -0.024065660387956697,
+              0.005654174398538693,
+              0.0005667121149599552
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "fixed_prefix_windows_per_run": 8,
+  "all_nine_original_fixed_prefix": {
+    "overall": {
+      "metrics": {
+        "oat": {
+          "windows": 72,
+          "weighted_window_loss": 0.0005574710442633828,
+          "velocity_mae": [
+            0.0583538820178041,
+            0.044766671085704327,
+            0.10082469624143818
+          ]
+        },
+        "sttt": {
+          "windows": 72,
+          "weighted_window_loss": 0.00048270036705517605,
+          "velocity_mae": [
+            0.0645860184643728,
+            0.03821249406933526,
+            0.09367170080268908
+          ]
+        },
+        "direct": {
+          "windows": 72,
+          "weighted_window_loss": 0.0004623301158753665,
+          "velocity_mae": [
+            0.05399477545223716,
+            0.04014688693536704,
+            0.09297208694180073
+          ]
+        }
+      },
+      "differences": {
+        "sttt_minus_oat": {
+          "weighted_window_loss": -7.477067720820677e-05,
+          "relative_loss_change_percent": -13.412477289651047,
+          "velocity_mae": [
+            0.006232136446568698,
+            -0.006554177016369067,
+            -0.007152995438749102
+          ]
+        },
+        "direct_minus_oat": {
+          "weighted_window_loss": -9.514092838801633e-05,
+          "relative_loss_change_percent": -17.066523789362243,
+          "velocity_mae": [
+            -0.004359106565566942,
+            -0.004619784150337286,
+            -0.00785260929963745
+          ]
+        },
+        "direct_minus_sttt": {
+          "weighted_window_loss": -2.037025117980956e-05,
+          "relative_loss_change_percent": -4.220061257480068,
+          "velocity_mae": [
+            -0.01059124301213564,
+            0.001934392866031781,
+            -0.0006996138608883484
+          ]
+        }
+      }
+    },
+    "by_seed": {
+      "3": {
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.000722610106996279,
+            "velocity_mae": [
+              0.05359364557079971,
+              0.04844154473782206,
+              0.11896215398640682
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0004923894213830055,
+            "velocity_mae": [
+              0.062387906364165246,
+              0.03251555288443342,
+              0.09943082956851867
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005332595850710789,
+            "velocity_mae": [
+              0.05219727560567359,
+              0.03807422343622117,
+              0.10460601954643305
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00023022068561327346,
+            "relative_loss_change_percent": -31.859599441564267,
+            "velocity_mae": [
+              0.008794260793365538,
+              -0.015925991853388645,
+              -0.019531324417888143
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00018935052192520002,
+            "relative_loss_change_percent": -26.20369132564251,
+            "velocity_mae": [
+              -0.0013963699651261194,
+              -0.010367321301600896,
+              -0.014356134439973772
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 4.087016368807344e-05,
+            "relative_loss_change_percent": 8.300374035916281,
+            "velocity_mae": [
+              -0.010190630758491658,
+              0.005558670551787749,
+              0.005175189977914371
+            ]
+          }
+        }
+      },
+      "7": {
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0004573174336949528,
+            "velocity_mae": [
+              0.06502504460513592,
+              0.04340742806865213,
+              0.09173448886334275
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.00044006435821259527,
+            "velocity_mae": [
+              0.06675388499085481,
+              0.041613824214437045,
+              0.08802568132523447
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.00040527632998673654,
+            "velocity_mae": [
+              0.054617486506079636,
+              0.040983490131717794,
+              0.08057001971489323
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -1.7253075482357512e-05,
+            "relative_loss_change_percent": -3.7726695313054504,
+            "velocity_mae": [
+              0.0017288403857188966,
+              -0.0017936038542150853,
+              -0.0037088075381082747
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -5.2041103708216235e-05,
+            "relative_loss_change_percent": -11.379645706428398,
+            "velocity_mae": [
+              -0.010407558099056281,
+              -0.0024239379369343367,
+              -0.011164469148449513
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -3.478802822585872e-05,
+            "relative_loss_change_percent": -7.905213766267483,
+            "velocity_mae": [
+              -0.012136398484775178,
+              -0.0006303340827192513,
+              -0.007455661610341238
+            ]
+          }
+        }
+      },
+      "11": {
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0004924855920989166,
+            "velocity_mae": [
+              0.056442955877476685,
+              0.04245104045063878,
+              0.09177744587456498
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005156473215699272,
+            "velocity_mae": [
+              0.06461626403809835,
+              0.04050810510913531,
+              0.09355859151431407
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.00044845443256828397,
+            "velocity_mae": [
+              0.05516956424495826,
+              0.04138294723816216,
+              0.09374022156407591
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": 2.3161729471010565e-05,
+            "relative_loss_change_percent": 4.703026817961908,
+            "velocity_mae": [
+              0.008173308160621666,
+              -0.0019429353415034711,
+              0.0017811456397490988
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -4.403115953063267e-05,
+            "relative_loss_change_percent": -8.940598514359976,
+            "velocity_mae": [
+              -0.0012733916325184252,
+              -0.0010680932124766188,
+              0.0019627756895109344
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -6.719288900164323e-05,
+            "relative_loss_change_percent": -13.030784063237133,
+            "velocity_mae": [
+              -0.009446699793140091,
+              0.0008748421290268524,
+              0.0001816300497618356
+            ]
+          }
+        }
+      }
+    },
+    "by_schedule": {
+      "mixed_steps": {
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0007536397285540508,
+            "velocity_mae": [
+              0.05888324075688919,
+              0.06396145327016711,
+              0.11976852091417338
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.00060767631745835,
+            "velocity_mae": [
+              0.07413504334787528,
+              0.04502680113849541,
+              0.11047404560182865
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005832404228033552,
+            "velocity_mae": [
+              0.04398950298006336,
+              0.06160896077441672,
+              0.11083055491326377
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00014596341109570081,
+            "relative_loss_change_percent": -19.36779678212417,
+            "velocity_mae": [
+              0.015251802590986095,
+              -0.018934652131671705,
+              -0.00929447531234473
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0001703993057506956,
+            "relative_loss_change_percent": -22.61018087218243,
+            "velocity_mae": [
+              -0.01489373777682583,
+              -0.00235249249575039,
+              -0.008937966000909611
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.4435894654994787e-05,
+            "relative_loss_change_percent": -4.021202398869139,
+            "velocity_mae": [
+              -0.030145540367811925,
+              0.016582159635921315,
+              0.00035650931143511866
+            ]
+          }
+        }
+      },
+      "reverse_transitions": {
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005986099890918505,
+            "velocity_mae": [
+              0.07003248581895605,
+              0.027225528998921316,
+              0.11056482869510849
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005233646337708438,
+            "velocity_mae": [
+              0.06209558176730449,
+              0.030170012032613158,
+              0.10598120162740088
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005103064593006183,
+            "velocity_mae": [
+              0.06682854863659789,
+              0.02362379222176969,
+              0.10071105981599733
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -7.524535532100671e-05,
+            "relative_loss_change_percent": -12.570013312868566,
+            "velocity_mae": [
+              -0.00793690405165156,
+              0.002944483033691842,
+              -0.00458362706770761
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -8.830352979123212e-05,
+            "relative_loss_change_percent": -14.751429378115988,
+            "velocity_mae": [
+              -0.0032039371823581603,
+              -0.0036017367771516255,
+              -0.009853768879111158
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -1.3058174470225413e-05,
+            "relative_loss_change_percent": -2.4950433460016685,
+            "velocity_mae": [
+              0.004732966869293399,
+              -0.006546219810843468,
+              -0.0052701418114035475
+            ]
+          }
+        }
+      },
+      "smooth_mixed": {
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0003201634151442471,
+            "velocity_mae": [
+              0.04614591947756708,
+              0.04311303098802455,
+              0.07214073911503267
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0003170601499363343,
+            "velocity_mae": [
+              0.05752743027793864,
+              0.03944066903689721,
+              0.06455985517883771
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.000293443465522126,
+            "velocity_mae": [
+              0.051166274740050234,
+              0.03520790780991471,
+              0.06737464609614108
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -3.103265207912774e-06,
+            "relative_loss_change_percent": -0.969275395352287,
+            "velocity_mae": [
+              0.011381510800371565,
+              -0.0036723619511273356,
+              -0.007580883936194965
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -2.671994962212109e-05,
+            "relative_loss_change_percent": -8.345722327481619,
+            "velocity_mae": [
+              0.005020355262483157,
+              -0.00790512317810984,
+              -0.004766093018891596
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.3616684414208317e-05,
+            "relative_loss_change_percent": -7.448644813594695,
+            "velocity_mae": [
+              -0.006361155537888408,
+              -0.004232761226982504,
+              0.0028147909173033697
+            ]
+          }
+        }
+      }
+    },
+    "by_seed_schedule": [
+      {
+        "seed": 3,
+        "schedule": "mixed_steps",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.0009445687976901594,
+            "velocity_mae": [
+              0.0618406618013978,
+              0.059414992574602365,
+              0.13499075081199408
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.0005902147596249734,
+            "velocity_mae": [
+              0.07456173188984394,
+              0.03376053646206856,
+              0.12605255178641528
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.0006447130684433683,
+            "velocity_mae": [
+              0.055454084649682045,
+              0.051354735624045134,
+              0.1174190707388334
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00035435403806518596,
+            "relative_loss_change_percent": -37.51489980737458,
+            "velocity_mae": [
+              0.01272107008844614,
+              -0.025654456112533808,
+              -0.008938199025578797
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0002998557292467911,
+            "relative_loss_change_percent": -31.74525031739941,
+            "velocity_mae": [
+              -0.0063865771517157555,
+              -0.008060256950557232,
+              -0.017571680073160678
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 5.449830881839484e-05,
+            "relative_loss_change_percent": 9.233640455386682,
+            "velocity_mae": [
+              -0.019107647240161896,
+              0.017594199161976576,
+              -0.008633481047581881
+            ]
+          }
+        }
+      },
+      {
+        "seed": 3,
+        "schedule": "reverse_transitions",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.0008045391293872068,
+            "velocity_mae": [
+              0.06539229769259691,
+              0.03711158991791308,
+              0.14174478565109894
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.0005777149384720668,
+            "velocity_mae": [
+              0.06383348198141903,
+              0.02211494604125619,
+              0.11935994698433205
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.0005442824223915767,
+            "velocity_mae": [
+              0.054200771264731884,
+              0.029181957943364978,
+              0.11214383994229138
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00022682419091514007,
+            "relative_loss_change_percent": -28.193058936475246,
+            "velocity_mae": [
+              -0.0015588157111778855,
+              -0.01499664387665689,
+              -0.022384838666766882
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00026025670699563017,
+            "relative_loss_change_percent": -32.3485455820974,
+            "velocity_mae": [
+              -0.011191526427865028,
+              -0.007929631974548101,
+              -0.029600945708807558
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -3.34325160804901e-05,
+            "relative_loss_change_percent": -5.787026412872754,
+            "velocity_mae": [
+              -0.009632710716687143,
+              0.0070670119021087885,
+              -0.007216107042040676
+            ]
+          }
+        }
+      },
+      {
+        "seed": 3,
+        "schedule": "smooth_mixed",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.00041872239391147094,
+            "velocity_mae": [
+              0.03354797721840441,
+              0.04879805172095075,
+              0.08015092549612746
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.0003092385660519763,
+            "velocity_mae": [
+              0.04876850522123277,
+              0.04167117614997551,
+              0.05287998993480869
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.00041078326437829195,
+            "velocity_mae": [
+              0.046936970902606845,
+              0.0336859767412534,
+              0.08425514795817435
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00010948382785949462,
+            "relative_loss_change_percent": -26.14711547590225,
+            "velocity_mae": [
+              0.01522052800282836,
+              -0.007126875570975244,
+              -0.027270935561318765
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -7.93912953317899e-06,
+            "relative_loss_change_percent": -1.8960365264957701,
+            "velocity_mae": [
+              0.013388993684202433,
+              -0.015112074979697354,
+              0.0041042224620468915
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 0.00010154469832631563,
+            "relative_loss_change_percent": 32.83700982795534,
+            "velocity_mae": [
+              -0.001831534318625927,
+              -0.00798519940872211,
+              0.03137515802336566
+            ]
+          }
+        }
+      },
+      {
+        "seed": 7,
+        "schedule": "mixed_steps",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.0004834083357741026,
+            "velocity_mae": [
+              0.05967206787317991,
+              0.07142569753341377,
+              0.09349137311801314
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.0005212237017586708,
+            "velocity_mae": [
+              0.07217769045382738,
+              0.05227527464739978,
+              0.08949845097959042
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.0004974762071517326,
+            "velocity_mae": [
+              0.032183320727199316,
+              0.06945529021322727,
+              0.09979201015084982
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": 3.781536598456824e-05,
+            "relative_loss_change_percent": 7.822654924643135,
+            "velocity_mae": [
+              0.012505622580647469,
+              -0.019150422886013985,
+              -0.003992922138422728
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 1.4067871377629977e-05,
+            "relative_loss_change_percent": 2.9101424895999095,
+            "velocity_mae": [
+              -0.027488747145980597,
+              -0.0019704073201864958,
+              0.006300637032836676
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.3747494606938266e-05,
+            "relative_loss_change_percent": -4.556104130877281,
+            "velocity_mae": [
+              -0.039994369726628065,
+              0.01718001556582749,
+              0.010293559171259403
+            ]
+          }
+        }
+      },
+      {
+        "seed": 7,
+        "schedule": "reverse_transitions",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.0006078592605189714,
+            "velocity_mae": [
+              0.07749312906526029,
+              0.021068237256258726,
+              0.10578040644759312
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.000491087823084129,
+            "velocity_mae": [
+              0.06673172087175772,
+              0.03648540121503174,
+              0.10297889995854348
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.0005068049957708233,
+            "velocity_mae": [
+              0.07805487141013145,
+              0.0204234488774091,
+              0.08889703685781569
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00011677143743484236,
+            "relative_loss_change_percent": -19.210275308653934,
+            "velocity_mae": [
+              -0.010761408193502575,
+              0.015417163958773017,
+              -0.0028015064890496433
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00010105426474814804,
+            "relative_loss_change_percent": -16.62461548449078,
+            "velocity_mae": [
+              0.0005617423448711634,
+              -0.0006447883788496256,
+              -0.01688336958977743
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": 1.5717172686694316e-05,
+            "relative_loss_change_percent": 3.2004810438970743,
+            "velocity_mae": [
+              0.011323150538373739,
+              -0.016061952337622643,
+              -0.014081863100727787
+            ]
+          }
+        }
+      },
+      {
+        "seed": 7,
+        "schedule": "smooth_mixed",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.0002806847047917843,
+            "velocity_mae": [
+              0.05790993687696755,
+              0.03772834941628389,
+              0.07593168702442199
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.000307881549794986,
+            "velocity_mae": [
+              0.06135224364697933,
+              0.03608079678087961,
+              0.07159969303756952
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.000211547787037654,
+            "velocity_mae": [
+              0.05361426738090813,
+              0.033071731304517016,
+              0.05302101213601418
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": 2.719684500320169e-05,
+            "relative_loss_change_percent": 9.68946456251567,
+            "velocity_mae": [
+              0.0034423067700117826,
+              -0.0016475526354042813,
+              -0.004331993986852467
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -6.913691775413031e-05,
+            "relative_loss_change_percent": -24.631523048403015,
+            "velocity_mae": [
+              -0.004295669496059418,
+              -0.004656618111766875,
+              -0.02291067488840781
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -9.6333762757332e-05,
+            "relative_loss_change_percent": -31.289228867880947,
+            "velocity_mae": [
+              -0.0077379762660712,
+              -0.0030090654763625935,
+              -0.018578680901555344
+            ]
+          }
+        }
+      },
+      {
+        "seed": 11,
+        "schedule": "mixed_steps",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.0008329420521978906,
+            "velocity_mae": [
+              0.05513699259608984,
+              0.061043669702485204,
+              0.1308234388125129
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.0007115904909914055,
+            "velocity_mae": [
+              0.07566570769995451,
+              0.049044592306017876,
+              0.11587113403948024
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.0006075319928149649,
+            "velocity_mae": [
+              0.044331103563308716,
+              0.06401685648597777,
+              0.11528058385010809
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00012135156120648505,
+            "relative_loss_change_percent": -14.569028047782407,
+            "velocity_mae": [
+              0.02052871510386467,
+              -0.011999077396467328,
+              -0.014952304773032665
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.00022541005938292566,
+            "relative_loss_change_percent": -27.06191370553742,
+            "velocity_mae": [
+              -0.010805889032781124,
+              0.002973186783492565,
+              -0.015542854962404817
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -0.00010405849817644061,
+            "relative_loss_change_percent": -14.62336828468066,
+            "velocity_mae": [
+              -0.031334604136645794,
+              0.014972264179959893,
+              -0.0005905501893721521
+            ]
+          }
+        }
+      },
+      {
+        "seed": 11,
+        "schedule": "reverse_transitions",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.00038343157736937317,
+            "velocity_mae": [
+              0.06721203069901094,
+              0.02349675982259214,
+              0.08416929398663342
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.0005012911397563355,
+            "velocity_mae": [
+              0.05572154244873673,
+              0.03190968884155154,
+              0.0956047579393271
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.000479831959739455,
+            "velocity_mae": [
+              0.06823000323493034,
+              0.021265969844534993,
+              0.10109230264788494
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": 0.0001178595623869623,
+            "relative_loss_change_percent": 30.73809496744293,
+            "velocity_mae": [
+              -0.011490488250274211,
+              0.008412929018959403,
+              0.01143546395269368
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": 9.640038237008184e-05,
+            "relative_loss_change_percent": 25.141482355590128,
+            "velocity_mae": [
+              0.001017972535919398,
+              -0.002230789978057146,
+              0.016923008661251515
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.1459180016880457e-05,
+            "relative_loss_change_percent": -4.2807818281630166,
+            "velocity_mae": [
+              0.01250846078619361,
+              -0.010643718997016549,
+              0.005487544708557834
+            ]
+          }
+        }
+      },
+      {
+        "seed": 11,
+        "schedule": "smooth_mixed",
+        "metrics": {
+          "oat": {
+            "windows": 8,
+            "weighted_window_loss": 0.000261083146729486,
+            "velocity_mae": [
+              0.04697984433732927,
+              0.042812691826839,
+              0.06033960482454859
+            ]
+          },
+          "sttt": {
+            "windows": 8,
+            "weighted_window_loss": 0.00033406033396204076,
+            "velocity_mae": [
+              0.06246154196560383,
+              0.04057003417983651,
+              0.0691998825641349
+            ]
+          },
+          "direct": {
+            "windows": 8,
+            "weighted_window_loss": 0.00025799934515043197,
+            "velocity_mae": [
+              0.05294758593663573,
+              0.03886601538397372,
+              0.0648477781942347
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": 7.297718723255477e-05,
+            "relative_loss_change_percent": 27.951703565212526,
+            "velocity_mae": [
+              0.01548169762827456,
+              -0.0022426576470024884,
+              0.008860277739586309
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -3.0838015790540254e-06,
+            "relative_loss_change_percent": -1.181156891083901,
+            "velocity_mae": [
+              0.005967741599306464,
+              -0.003946676442865282,
+              0.004508173369686119
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -7.606098881160879e-05,
+            "relative_loss_change_percent": -22.768638200622647,
+            "velocity_mae": [
+              -0.009513956028968096,
+              -0.001704018795862794,
+              -0.004352104369900189
+            ]
+          }
+        }
+      }
+    ],
+    "by_command": [
+      {
+        "schedule": "mixed_steps",
+        "knot": 0,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0007536397285540508,
+            "velocity_mae": [
+              0.05888324075688919,
+              0.06396145327016711,
+              0.11976852091417338
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.00060767631745835,
+            "velocity_mae": [
+              0.07413504334787528,
+              0.04502680113849541,
+              0.11047404560182865
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005832404228033552,
+            "velocity_mae": [
+              0.04398950298006336,
+              0.06160896077441672,
+              0.11083055491326377
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -0.00014596341109570081,
+            "relative_loss_change_percent": -19.36779678212417,
+            "velocity_mae": [
+              0.015251802590986095,
+              -0.018934652131671705,
+              -0.00929447531234473
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -0.0001703993057506956,
+            "relative_loss_change_percent": -22.61018087218243,
+            "velocity_mae": [
+              -0.01489373777682583,
+              -0.00235249249575039,
+              -0.008937966000909611
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.4435894654994787e-05,
+            "relative_loss_change_percent": -4.021202398869139,
+            "velocity_mae": [
+              -0.030145540367811925,
+              0.016582159635921315,
+              0.00035650931143511866
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "reverse_transitions",
+        "knot": 0,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005986099890918505,
+            "velocity_mae": [
+              0.07003248581895605,
+              0.027225528998921316,
+              0.11056482869510849
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005233646337708438,
+            "velocity_mae": [
+              0.06209558176730449,
+              0.030170012032613158,
+              0.10598120162740088
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.0005103064593006183,
+            "velocity_mae": [
+              0.06682854863659789,
+              0.02362379222176969,
+              0.10071105981599733
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -7.524535532100671e-05,
+            "relative_loss_change_percent": -12.570013312868566,
+            "velocity_mae": [
+              -0.00793690405165156,
+              0.002944483033691842,
+              -0.00458362706770761
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -8.830352979123212e-05,
+            "relative_loss_change_percent": -14.751429378115988,
+            "velocity_mae": [
+              -0.0032039371823581603,
+              -0.0036017367771516255,
+              -0.009853768879111158
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -1.3058174470225413e-05,
+            "relative_loss_change_percent": -2.4950433460016685,
+            "velocity_mae": [
+              0.004732966869293399,
+              -0.006546219810843468,
+              -0.0052701418114035475
+            ]
+          }
+        }
+      },
+      {
+        "schedule": "smooth_mixed",
+        "knot": 0,
+        "metrics": {
+          "oat": {
+            "windows": 24,
+            "weighted_window_loss": 0.0003201634151442471,
+            "velocity_mae": [
+              0.04614591947756708,
+              0.04311303098802455,
+              0.07214073911503267
+            ]
+          },
+          "sttt": {
+            "windows": 24,
+            "weighted_window_loss": 0.0003170601499363343,
+            "velocity_mae": [
+              0.05752743027793864,
+              0.03944066903689721,
+              0.06455985517883771
+            ]
+          },
+          "direct": {
+            "windows": 24,
+            "weighted_window_loss": 0.000293443465522126,
+            "velocity_mae": [
+              0.051166274740050234,
+              0.03520790780991471,
+              0.06737464609614108
+            ]
+          }
+        },
+        "differences": {
+          "sttt_minus_oat": {
+            "weighted_window_loss": -3.103265207912774e-06,
+            "relative_loss_change_percent": -0.969275395352287,
+            "velocity_mae": [
+              0.011381510800371565,
+              -0.0036723619511273356,
+              -0.007580883936194965
+            ]
+          },
+          "direct_minus_oat": {
+            "weighted_window_loss": -2.671994962212109e-05,
+            "relative_loss_change_percent": -8.345722327481619,
+            "velocity_mae": [
+              0.005020355262483157,
+              -0.00790512317810984,
+              -0.004766093018891596
+            ]
+          },
+          "direct_minus_sttt": {
+            "weighted_window_loss": -2.3616684414208317e-05,
+            "relative_loss_change_percent": -7.448644813594695,
+            "velocity_mae": [
+              -0.006361155537888408,
+              -0.004232761226982504,
+              0.0028147909173033697
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

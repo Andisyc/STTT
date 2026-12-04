@@ -13,6 +13,7 @@ interactive:
 demo:
   figure_eight:
     enabled: true
+    source: ttt_v14  # Use mixup_0kg for TTT/model/mixup_0kg/student_iter_0031.pt.
     width_m: 4.0
     height_m: 2.0
     speed_m_s: 0.3

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "insertion_seed": 0,
+  "reset_seeds": [3, 7, 11],
+  "frequency_hz": 1.5,
+  "payload_kg": 3.0,
+  "reset_prelude": {"description": "Two windows of OAT at seed-specific commands before the common warmup; guarantees physically distinct evaluation starts even on deterministic-standing reset backends.", "windows": 2, "commands_by_seed": {"3": [0.16, 0.07, -0.18], "7": [0.24, -0.09, 0.12], "11": [0.32, 0.02, 0.25]}},
+  "ctrl_dt": 0.02,
+  "window_steps": 10,
+  "common_warmup": {"actor": "OAT", "windows": 4, "command": [0.23, 0.04, -0.08]},
+  "schedules": [
+    {"id": "mixed_steps", "interpolation": "hold", "windows_per_knot": 8, "knots": [[0.46, 0.14, 0.28], [0.18, -0.19, -0.36], [0.36, 0.10, -0.22], [0.12, -0.12, 0.46]]},
+    {"id": "reverse_transitions", "interpolation": "hold", "windows_per_knot": 8, "knots": [[-0.18, 0.13, -0.24], [0.38, -0.11, 0.38], [-0.12, -0.16, 0.18], [0.22, 0.18, -0.32]]},
+    {"id": "smooth_mixed", "interpolation": "cyclic_smoothstep_to_next", "windows_per_knot": 8, "knots": [[0.52, -0.10, 0.15], [0.10, 0.24, -0.42], [-0.10, -0.13, -0.14], [0.28, 0.08, 0.48]]}
+  ],
+  "inclusion": "All scored windows, including transitions and the first scored window; score each schedule from its own reset and identical OAT warmup. No outcome-dependent exclusion. Abort on termination, payload mismatch, or learning. Distinct seeds share schedules.",
+  "primary": "Mean window displacement loss 0.5*sum(axis_weight*(measured_delta-target_delta)^2); production integrated command compared to measured pelvis endpoint movement in window-start heading, wrapped yaw. Axis MAE is mean abs(window displacement residual / duration) in m/s, m/s, rad/s. Window-weighted means (equal duration); report per seed, schedule, and knot."
+}

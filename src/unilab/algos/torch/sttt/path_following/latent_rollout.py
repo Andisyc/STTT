@@ -375,6 +375,7 @@ class PlannerTrackerRollout:
         history_valid_mask: torch.Tensor, commands: torch.Tensor, *,
         ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
         generator: torch.Generator, source_phases: torch.Tensor | None = None,
+        prior_generator: torch.Generator | None = None,
     ) -> PlannerRolloutResult:
         """Replan on each recorded full command, not path feedback or replayed joint actions.
 
@@ -403,6 +404,8 @@ class PlannerTrackerRollout:
             ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
         obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
         latent = start.latent
+        if prior_generator is not None:
+            generator = prior_generator
         source_actions, actions, motions = [], [], []
         with _frozen_model(self.model), _frozen_model(self.policy.idm):
             for tick, command in enumerate(commands.unbind(1)):
@@ -425,6 +428,7 @@ class PlannerTrackerRollout:
         ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
         generator: torch.Generator, parameters: Sequence[nn.Parameter],
         source_phases: torch.Tensor | None = None,
+        prior_generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return y[3], J[3,N] at the caller's installed execution-version LoRA.
 
@@ -437,7 +441,7 @@ class PlannerTrackerRollout:
         predicted = self.run_command_window(
             observation_history, action_history, history_valid_mask, commands,
             ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s,
-            generator=generator, source_phases=source_phases).window_displacement[0]
+            generator=generator, source_phases=source_phases, prior_generator=prior_generator).window_displacement[0]
         jacobian = predicted.new_empty((3, sum(parameter.numel() for parameter in parameters)))
         for row in range(3):
             gradients = torch.autograd.grad(predicted[row], parameters, retain_graph=row < 2)

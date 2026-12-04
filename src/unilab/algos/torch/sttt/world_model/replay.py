@@ -119,7 +119,8 @@ class EpisodeReplay:
             raise ValueError("cannot train from an empty physical replay")
         return self.sample_indices(self._rng.integers(self.num_starts, size=batch_size).tolist(), device=device)
 
-    def sample_indices(self, indices: Sequence[int], *, device: Any = None) -> PretrainingBatch:
+    def sample_indices(self, indices: Sequence[int], *, device: Any = None,
+                       include_source_history: bool = False) -> PretrainingBatch:
         self._index()
         samples = []
         for selected in indices:
@@ -130,7 +131,8 @@ class EpisodeReplay:
             identity = self._keys[slot]
             samples.append((identity, self._episodes[identity], (selected - first) * self.window_steps))
         return collate_pretraining_sequences(samples, self.contract, rollout_windows=self.rollout_windows,
-                                             device=self.device if device is None else device)
+                                             device=self.device if device is None else device,
+                                             include_source_history=include_source_history)
 
     def episodes(self):
         """Read-only snapshots for cold-path export and held-out identity checks."""

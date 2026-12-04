@@ -23,6 +23,7 @@ from unilab.algos.torch.distill.fada.runtime_policy import (
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.world_model.checkpoint import LoadedWorldModel
+from unilab.algos.torch.sttt.world_model.model import LatentWorldModel
 from unilab.algos.torch.sttt.world_model.pretraining_data import PretrainingBatch
 from unilab.algos.torch.sttt.world_model.types import RolloutStart
 
@@ -99,7 +100,13 @@ class ActorTrainingConfig:
 
 
 def load_rollout(loaded: LoadedWorldModel, policy_checkpoint: str | Path, *, device: str = "cpu") -> PlannerTrackerRollout:
-    source = loaded.contract["source"]
+    return build_policy_rollout(loaded.model, loaded.contract, policy_checkpoint, device=device)
+
+
+def build_policy_rollout(model: LatentWorldModel, contract: Mapping[str, Any],
+                         policy_checkpoint: str | Path, *, device: str | torch.device) -> PlannerTrackerRollout:
+    """Bind a frozen Planner–Tracker to the live WM and its archived action contract."""
+    source = contract["source"]
     digest_state = hashlib.sha256()
     with Path(policy_checkpoint).open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
@@ -108,17 +115,17 @@ def load_rollout(loaded: LoadedWorldModel, policy_checkpoint: str | Path, *, dev
     if digest != source["checkpoint_sha256"]:
         raise ValueError("Planner–Tracker checkpoint differs from the WM data source")
     policy = load_fada_deployable_policy_checkpoint(policy_checkpoint, device=device).policy
-    if loaded.contract["data"]["observation_dim"] == 66:
+    if contract["data"]["observation_dim"] == 66:
         profile = LegacyFADAPlaybackProfile.from_source(source["source_profile"]["source_profile"])
         policy.legacy_preprocessing = source["preprocessing"]
     else:
         profile = OfficialFADAPlaybackProfile.from_mapping(source["source_profile"], source_identity=source["source_profile"]["source_identity"])
-    policy.to(next(loaded.model.parameters())).eval().requires_grad_(False)
+    policy.to(next(model.parameters())).eval().requires_grad_(False)
     if asdict(profile) != source["source_profile"]:
         # JSON removes tuple/list differences but retains every physical value.
         if json.loads(json.dumps(asdict(profile))) != source["source_profile"]:
             raise ValueError("reconstructed source execution profile differs")
-    return PlannerTrackerRollout(loaded.model, policy, profile, source["preprocessing"],
+    return PlannerTrackerRollout(model, policy, profile, source["preprocessing"],
                                  target_joint_names=source["target_joint_names"],
                                  target_default_joint_angles=source["target_default_joint_angles"],
                                  target_action_scale=source["target_action_scale"])

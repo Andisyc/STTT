@@ -43,6 +43,7 @@ htmlcov/
 .kiro/
 
 # Project specific
+/outputs/
 logs/
 runs/
 artifacts/fada_context/*.pt

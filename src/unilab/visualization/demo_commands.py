@@ -9,6 +9,12 @@ from typing import Any
 
 import numpy as np
 
+_GERONO_TABLES = {
+    "ttt_v14": "gerono_v14.npz",
+    "mixup_0kg": "gerono_mixup_0kg.npz",
+    "mixup_0kg_long": "gerono_mixup_0kg_long.npz",
+}
+
 
 @dataclass(frozen=True)
 class FigureEightCommandConfig:
@@ -16,6 +22,7 @@ class FigureEightCommandConfig:
     height_m: float = 3.0
     speed_m_s: float = 0.3
     segment_duration_s: float = 0.8
+    source: str = "analytic"
 
 
 class FigureEightCommandProgram:
@@ -48,6 +55,10 @@ class FigureEightCommandProgram:
                 f"requires at least {required_steps} for prediction_horizon="
                 f"{prediction_horizon}, window_size={window_size}, update_interval={update_interval}"
             )
+        if config.source in _GERONO_TABLES:
+            return cls._from_saved_table(config, ctrl_dt=ctrl_dt)
+        if config.source != "analytic":
+            raise ValueError(f"Unknown figure-eight source: {config.source!r}")
         segment_dt = segment_steps * float(ctrl_dt)
         parameter = np.linspace(0.0, np.pi / 2.0, 4097)
         a, b = config.width_m / 2.0, config.height_m
@@ -93,6 +104,28 @@ class FigureEightCommandProgram:
         program.segment_duration_s = segment_dt
         program.duration_s = len(commands) * segment_dt
         program.total_control_steps = len(commands) * segment_steps
+        program.commands.setflags(write=False)
+        program.reference_points.setflags(write=False)
+        return program
+
+    @classmethod
+    def _from_saved_table(cls, config: FigureEightCommandConfig, *, ctrl_dt: float) -> FigureEightCommandProgram:
+        """Replay checkpoint-specific commands with their independent reference path."""
+        from unilab.assets import ASSETS_ROOT_PATH
+
+        if (config.width_m, config.height_m, config.speed_m_s, config.segment_duration_s) != (4., 2., .3, .8):
+            raise ValueError(f"{config.source} has fixed geometry and timing; use source=analytic for a custom route")
+        program = cls()
+        with np.load(ASSETS_ROOT_PATH / "demo_commands" / _GERONO_TABLES[config.source], allow_pickle=False) as data:
+            program.commands = data["commands"]
+            program.reference_points = data["reference_points"]
+            program.ctrl_dt = float(data["ctrl_dt"])
+            program.segment_steps = int(data["segment_steps"])
+        if not np.isclose(ctrl_dt, program.ctrl_dt, rtol=0, atol=1e-9):
+            raise ValueError(f"{config.source} requires ctrl_dt={program.ctrl_dt}, got {ctrl_dt}")
+        program.total_control_steps = len(program.commands) * program.segment_steps
+        program.segment_duration_s = program.segment_steps * program.ctrl_dt
+        program.duration_s = program.total_control_steps * program.ctrl_dt
         program.commands.setflags(write=False)
         program.reference_points.setflags(write=False)
         return program

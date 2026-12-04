@@ -265,6 +265,7 @@ official_playback:
 demo:
   figure_eight:
     enabled: false
+    source: analytic
     width_m: 6.0
     height_m: 3.0
     speed_m_s: 0.3

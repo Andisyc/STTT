@@ -53,12 +53,15 @@ def _playback_copy(playback):
 
 
 class _RecordedCommands:
-    def __init__(self, playback, commands):
+    def __init__(self, playback, commands, frames=None):
         self.playback, self.commands, self.index = playback, commands, 0
+        self.frames = frames
 
     def act(self, observation, command):
         # The official 7D command includes phase; the fork cannot substitute a different
         # phase or zero-pad it. Proprioception and SOURCE action histories evolve normally.
+        if self.frames is not None:
+            self.frames[self.index] = self.playback.project_observation(observation)[0].detach().cpu().numpy()
         row = self.commands[self.index:self.index + 1]
         self.index += 1
         return self.playback.act(observation, row)
@@ -94,13 +97,54 @@ def _same_rng(policy, rng, mps):
             torch.mps.set_rng_state(old)
 
 
-def _physical_pair(session, commands, before, after, cfg):
-    """First collect the real labeled window, then replay its two parameterizations from its origin."""
+def _mean_sample_candidate(updater, window, diagnostics, prior_cov, draws):
+    """Same measured error, start posterior and pre-window P; average J before a single solve."""
+    theta = window.theta_exec
+    error = updater.solver.theta.new_tensor(diagnostics['measured_error'])
+    seed = diagnostics['seed']
+    _, total = updater._forecast_at(window, theta, seed, jacobian=True)
+    def solve(j):
+        j = j.to(prior_cov)
+        step, norm, variance, _ = updater.solver._bounded_step(j, error, prior_cov @ j.T)
+        return theta.to(step) + step, norm, variance, (j @ step).tolist()
+
+    single, _, _, _ = solve(total)
+    torch.testing.assert_close(single, updater.solver.theta, atol=1e-7, rtol=1e-5)
+    for offset in range(1, draws):
+        _, j = updater._forecast_at(window, theta, seed, jacobian=True, prior_seed=(seed + offset) % 2**63)
+        total.add_(j)
+    return solve(total.div_(draws))
+
+
+def _replay_env_actions(session, origin, commands, actions, mass):
+    """Apply recorded ENV actions at the same wrapper boundary as step_once, without a policy call."""
+    from .command_evaluation import _load_check
+    _restore(session, origin)
+    start = _truth(session.env)
+    rows = torch.as_tensor(actions, device=session.device)
+    for command, row in zip(commands, rows, strict=True):
+        session.set_external_command(command[None, :3])
+        session.obs, _, _, _ = session.wrapped_env.step(row.unsqueeze(0))
+        session.step_count += 1
+        _load_check(session, mass)
+        np.testing.assert_array_equal(session.info['current_actions'][0], row.detach().cpu().numpy())
+    return _path_delta(start, _truth(session.env))
+
+
+def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=None, policy_frames=None,
+                   sample_comparison=None, action_replay=None, velocity_swap=None, forecast_seed=None):
+    """Replay a measured window with two policies. With after=None, use its own committed update."""
     from .command_evaluation import _load_check
     ctl = session.controller
     updater = ctl.updater
-    if not ctl.frozen or ctl.backlog or not ctl.collector.at_boundary:
-        raise RuntimeError('paired forks require frozen learning, an empty queue and an exact H-step origin')
+    version, reference = updater.actor_snapshot()
+    if (ctl.frozen != (after is not None) or ctl.backlog or not ctl.collector.at_boundary
+            or not torch.equal(before, reference)):
+        raise RuntimeError('paired fork requires the executing actor at an idle window boundary')
+    if sample_comparison is not None:
+        if after is not None or not torch.equal(before, updater.solver.theta):
+            raise RuntimeError('sample comparison requires a synchronous pre-update solver')
+        prior_cov = updater.solver.P.clone()
     origin = _capture(session)
     histories = _playback_copy(ctl.playback)
     rng = capture_rng(histories.policy)
@@ -122,14 +166,26 @@ def _physical_pair(session, commands, before, after, cfg):
     current = _capture(session)
     parameters = adapter_parameters(histories.policy)
     reference = updater.actor_snapshot()[1]
-    if not torch.equal(before, reference):
-        raise ValueError('replayed nominal window is not the actual pre-update Planner')
+    if after is None:
+        ctl.flush_learning()
+        published, reference = updater.actor_snapshot()
+        if published != version + 1 or window.actor_version != version:
+            raise RuntimeError('selected window did not publish one adjacent Planner update')
+        after = reference
+    candidates = [before, after]
+    if sample_comparison is not None:
+        candidate, norm, variance, predicted = _mean_sample_candidate(
+            updater, window, ctl.last_update.diagnostics, prior_cov, sample_comparison['draws'])
+        del prior_cov
+        candidates.append(candidate)
+        sample_comparison.update(step_norm=norm, sigma_sq=variance, predicted_Jd=predicted)
     measured = []
     try:
-        for branch, theta in enumerate((before, after)):
+        for branch, theta in enumerate(candidates):
             _restore(session, origin)
             updater.layout.copy_to_(parameters, theta)
-            controller = _RecordedCommands(_playback_copy(histories), window.sequence['commands'])
+            controller = _RecordedCommands(_playback_copy(histories), window.sequence['commands'],
+                                           None if policy_frames is None or branch > 1 else policy_frames[branch])
             session.bind_controller(controller)
             start = _truth(session.env)
             with _same_rng(histories.policy, rng, mps):
@@ -143,14 +199,88 @@ def _physical_pair(session, commands, before, after, cfg):
                         if (not np.allclose(source, window.sequence['source_actions'][i], rtol=1e-5, atol=1e-6)
                                 or not np.allclose(actual, window.sequence['actions'][i], rtol=1e-5, atol=1e-6)):
                             raise RuntimeError('restored nominal branch does not reproduce recorded SOURCE/ENV actions')
+                    elif branch == 1 and after_env_actions is not None:
+                        after_env_actions[i] = session.info['current_actions'][0]
             measured.append(_path_delta(start, _truth(session.env)))
+        if action_replay is not None:
+            seed = ctl.last_update.diagnostics['seed'] if forecast_seed is None else forecast_seed
+            simulated, forecast = [], []
+            for theta, recorded, expected in zip((before, after),
+                    (window.sequence['actions'], after_env_actions), measured[:2], strict=True):
+                with _same_rng(histories.policy, rng, mps):
+                    control = _replay_env_actions(session, origin, commands, recorded, cfg.payload_kg)
+                np.testing.assert_allclose(control, expected, rtol=1e-5, atol=1e-7,
+                                           err_msg='executed action replay did not recover physical endpoint')
+                endpoint, imagined = updater._forecast_at(window, theta, seed, jacobian=False)
+                forecast.append(endpoint.detach().cpu().numpy())
+                with _same_rng(histories.policy, rng, mps):
+                    simulated.append(_replay_env_actions(session, origin, commands, imagined, cfg.payload_kg))
+            action_replay.update(ticks=len(commands), before=simulated[0].tolist(), after=simulated[1].tolist(),
+                                 change=motion_difference(simulated[1], simulated[0]).tolist(),
+                                 wm_change=motion_difference(forecast[1], forecast[0]).tolist())
+        if velocity_swap is not None:
+            metrics, swapped_actions = velocity_swap_window(
+                updater, window, policy_frames, ctl.last_update.diagnostics, after_env_actions)
+            velocity_swap.update(metrics)
+            if action_replay is not None:
+                endpoints = []
+                for actions in swapped_actions:
+                    with _same_rng(histories.policy, rng, mps):
+                        endpoints.append(_replay_env_actions(session, origin, commands, actions, cfg.payload_kg))
+                action_replay['with_measured_velocity'] = {
+                    'before': endpoints[0].tolist(), 'after': endpoints[1].tolist(),
+                    'change': motion_difference(endpoints[1], endpoints[0]).tolist()}
     finally:
         updater.layout.copy_to_(parameters, reference)
         session.bind_controller(ctl)
         _restore(session, current)
     if not np.allclose(measured[0], window.measured_delta, rtol=1e-5, atol=1e-6):
         raise RuntimeError('restored nominal branch does not reproduce the recorded physical displacement')
+    if sample_comparison is not None:
+        trial = measured.pop()
+        sample_comparison.update(direction_score(measured[0], trial, window.command_delta,
+            np.asarray(sample_comparison['predicted_Jd']), np.asarray(updater.config.axis_weights)))
     return window, *measured
+
+
+def velocity_swap_window(updater, window, frames, diagnostics, after_actions):
+    """Substitute measured velocity in decoded frames only; use the ordinary full WM forecast."""
+    layout = (updater.rollout.preprocessing['observation_layout'] if updater.rollout.spec.family == 'legacy'
+              else (('gyro', 3), ('dof_pos', 29), ('dof_vel', 29), ('gravity', 3)))
+    offset = 0
+    for name, width in layout:
+        if name == 'dof_vel' and width == 29:
+            field = slice(offset, offset + width)
+            break
+        offset += width
+    else:
+        raise ValueError('expected a 29-joint velocity field')
+    np.testing.assert_allclose(frames[0, :, field], window.sequence['observations'][:-1, field], atol=1e-6, rtol=1e-5)
+    np.testing.assert_array_equal(frames[0, 0, field], frames[1, 0, field])
+    poses, actions = _rollout_with_velocity(updater, window, diagnostics['seed'], frames[:, :, field], field)
+    real_actions = actions[0].new_tensor(after_actions - window.sequence['actions'])
+    action_error = ((actions[1] - actions[0]) - real_actions).square().mean(-1).sqrt().tolist()
+    return {'ticks': len(action_error), 'wm_before': poses[0], 'wm_after': poses[1],
+            'wm_change': motion_difference(poses[1], poses[0]).tolist(), 'action_delta_error_rms': action_error}, actions
+
+
+def _rollout_with_velocity(updater, window, seed, velocities, field):
+    poses, actions = [], []
+    for branch, theta in enumerate((window.theta_exec, updater.actor_snapshot()[1])):
+        measured = torch.as_tensor(velocities[branch], device=updater.rollout.device, dtype=updater.rollout.dtype)
+        tick = 1  # Tick 0 already starts from measured history; decode produces the NEXT policy frame.
+        def replace_velocity(_module, _inputs, body):
+            nonlocal tick
+            body[:, field] = measured[tick]
+            tick += 1
+            return body
+        with updater.model.proprio_decoder.register_forward_hook(replace_velocity):
+            pose, action = updater._forecast_at(window, theta, seed, jacobian=False)
+        if tick != len(measured):
+            raise RuntimeError('velocity substitution and action ticks were not aligned')
+        poses.append(pose.tolist())
+        actions.append(action)
+    return poses, actions
 
 
 def evaluate_heldout(session, cfg, snapshots, seed):

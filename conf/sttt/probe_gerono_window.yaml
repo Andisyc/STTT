@@ -1,0 +1,9 @@
+defaults:
+  - calibrate_gerono
+  - _self_
+
+calibration_log: ???
+window_id: ???
+velocity_readout: false
+planner_update_samples: 0
+replay_wm_actions: false

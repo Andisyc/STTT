@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .losses import PREDICTION_STATISTICS, pretraining_loss
+from .action_supervision import action_decision_mask
+from .losses import ACTION_STATISTICS, PREDICTION_STATISTICS, pretraining_loss
 from .pretraining_data import PretrainingBatch, _positive_integer, select_pretraining_batch
+
+if TYPE_CHECKING:
+    from ..path_following.latent_rollout import PlannerTrackerRollout
 
 
 def _target_counts(batch: PretrainingBatch) -> dict[str, torch.Tensor]:
@@ -25,8 +29,10 @@ def _target_counts(batch: PretrainingBatch) -> dict[str, torch.Tensor]:
 
 
 class WorldModelLearner:
-    def __init__(self, model, training: Mapping[str, Any], loss: Mapping[str, Any], *, updates: int = 0):
+    def __init__(self, model, training: Mapping[str, Any], loss: Mapping[str, Any], *,
+                 updates: int = 0, policy_rollout: PlannerTrackerRollout | None = None):
         self.model, self.loss_config = model, dict(loss)
+        self.policy_rollout = policy_rollout
         microbatch = training.get("microbatch_size")
         self.microbatch_size = _positive_integer(training["batch_size"] if microbatch is None else microbatch, "microbatch_size")
         self.clip = float(training["gradient_clip_norm"])
@@ -74,19 +80,27 @@ class WorldModelLearner:
                    "prior_reconstruction_loss": config.get("prior_reconstruction_scale", 1.),
                    "overshoot_loss": config.get("overshoot_scale", 1.), "motion_loss": config.get("motion_scale", 1.),
                    "window_loss": config.get("motion_scale", 1.) * config.get("window_scale", 1.), "risk_loss": config.get("risk_scale", 1.)}
+        statistics = PREDICTION_STATISTICS
+        if self.policy_rollout is not None:
+            normalized_by["action_loss"] = "action"
+            weights["action_loss"] = config.get("action_consistency_scale", 0.)
+            denominators["action"] = action_decision_mask(batch).sum()
+            statistics += ACTION_STATISTICS
         totals: dict[str, torch.Tensor] = {}
         for offset in range(0, batch.previous_action.shape[0], self.microbatch_size):
             part = select_pretraining_batch(batch, slice(offset, offset + self.microbatch_size))
-            losses = pretraining_loss(self.model, part, **config)
+            losses = pretraining_loss(self.model, part, policy_rollout=self.policy_rollout, **config)
             if not bool(torch.isfinite(torch.stack(list(losses.values()))).all()):
                 raise ValueError("non-finite world-model training loss")
             counts = _target_counts(part)
+            if self.policy_rollout is not None:
+                counts["action"] = losses["action_count"]
             scaled = {key: losses[key] * counts[group] / denominators[group].clamp_min(1)
                       for key, group in normalized_by.items()}
             total = losses["loss"] if self.microbatch_size >= batch.previous_action.shape[0] else torch.stack([weights[key] * scaled[key] for key in weights]).sum()
             total.backward()
             values = {**scaled, "loss": total,
-                      **{key: losses[key] for key in PREDICTION_STATISTICS}}
+                      **{key: losses[key] for key in statistics}}
             for key, value in values.items():
                 totals[key] = totals.get(key, torch.zeros_like(value)) + value.detach()
         motion_norm = torch.nn.utils.clip_grad_norm_(self.model.motion_head.parameters(), self.motion_clip, error_if_nonfinite=True)

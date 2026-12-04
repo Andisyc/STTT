@@ -917,20 +917,27 @@ def test_legacy_capture_pretraining_resume_and_runtime_without_yaml(tmp_path):
 
 def test_legacy_empty_scene_poles_migrate_through_strict_registry(tmp_path):
     from unilab.algos.torch.distill.fada.legacy_deployment import build_legacy_playback_env_override
+    from unilab.assets import ASSETS_ROOT_PATH
     from unilab.base.registry import apply_cfg_overrides
     from unilab.base.scene import SceneCfg
 
     _, original_profile = legacy_case(tmp_path / "inputs")
     source = deepcopy(original_profile.source_profile)
-    scene = {"model_file": "/ssd1/cyx/TTT/src/unilab/assets/robots/g1/scene_flat.xml",
-             "fragment_files": [], "terrain": None, "task_poles": []}
+    foreign = tmp_path / "old_checkout/src/unilab/assets/robots/g1"
+    custom = tmp_path / "custom.xml"
+    custom.touch()
+    scene = {"model_file": str(foreign / "scene_flat.xml"),
+             "fragment_files": [str(foreign / "stand_support_task.xml"), str(custom)],
+             "terrain": None, "task_poles": []}
     source["environment_config"]["scene"] = scene
     profile = replace(original_profile, source_profile=source)
     original = deepcopy(source)
     restored = build_legacy_playback_env_override(profile, {})
     target = SceneCfg(model_file="scene_previous.xml")
     apply_cfg_overrides(target, restored["scene"])
-    expected = {key: value for key, value in scene.items() if key != "task_poles"}
+    local = ASSETS_ROOT_PATH / "robots/g1"
+    expected = {"model_file": str(local / "scene_flat.xml"),
+                "fragment_files": [str(local / "stand_support_task.xml"), str(custom)], "terrain": None}
     assert asdict(target) == expected
     assert source == original
 

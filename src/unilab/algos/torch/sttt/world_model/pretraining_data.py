@@ -35,6 +35,7 @@ class PretrainingBatch:
     observation_mask: torch.Tensor
     transition_mask: torch.Tensor
     origins: tuple[tuple[str, int], ...]
+    policy_source_action_history: torch.Tensor | None = None  # includes the origin's preceding action
 
 
 @dataclass(frozen=True)
@@ -102,9 +103,11 @@ class PretrainingSequenceSampler:
         rollout_windows: int = 2,
         seed: int = 0,
         cache_size: int = 2,
+        include_source_history: bool = False,
     ):
         self.rollout_windows = _positive_integer(rollout_windows, "rollout_windows")
         self.cache_size = _positive_integer(cache_size, "cache_size")
+        self.include_source_history = include_source_history
         if isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0:
             raise ValueError("seed must be a nonnegative integer")
         paths = [directories] if isinstance(directories, (str, Path)) else list(directories)
@@ -206,7 +209,8 @@ class PretrainingSequenceSampler:
                for i in selected):
             raise ValueError("pretraining start indices must be integers in [0, num_starts)")
         if self._replay is not None:
-            return self._replay.sample_indices([int(index) for index in selected], device=device)
+            return self._replay.sample_indices([int(index) for index in selected], device=device,
+                                               include_source_history=self.include_source_history)
         grouped: dict[int, list[tuple[int, int]]] = {}
         for row, selected_index in enumerate(selected):
             shard_index = bisect_right(self._ends, int(selected_index))
@@ -222,7 +226,8 @@ class PretrainingSequenceSampler:
                     yield row, (identity, raw, origin)
 
         return _collate_pretraining_sequences(samples(), len(selected), self.contract,
-                                             rollout_windows=self.rollout_windows, device=device)
+                                             rollout_windows=self.rollout_windows, device=device,
+                                             include_source_history=self.include_source_history)
 
     def _sampling_identity(self) -> dict[str, Any]:
         return {"contract": self.contract, "rollout_windows": self.rollout_windows,
@@ -254,14 +259,16 @@ class PretrainingSequenceSampler:
 
 
 def collate_pretraining_sequences(samples, contract: Mapping[str, Any], *, rollout_windows: int,
-                                  device: str | torch.device = "cpu") -> PretrainingBatch:
+                                  device: str | torch.device = "cpu", include_source_history: bool = False) -> PretrainingBatch:
     """Crop real episode prefixes identically for immutable archives and live replay."""
     return _collate_pretraining_sequences(enumerate(samples), len(samples), contract,
-                                         rollout_windows=rollout_windows, device=device)
+                                         rollout_windows=rollout_windows, device=device,
+                                         include_source_history=include_source_history)
 
 
 def _collate_pretraining_sequences(samples, batch_size: int, contract: Mapping[str, Any], *,
-                                   rollout_windows: int, device: str | torch.device) -> PretrainingBatch:
+                                   rollout_windows: int, device: str | torch.device,
+                                   include_source_history: bool) -> PretrainingBatch:
     """Fill final batch rows directly; never retain uncropped episode samples."""
     if not batch_size:
         raise ValueError("cannot sample an empty pretraining batch")
@@ -277,6 +284,7 @@ def _collate_pretraining_sequences(samples, batch_size: int, contract: Mapping[s
             sequence[key] = np.zeros((batch_size, length, *tail), dtype=dtype)
     history_observations = np.zeros((batch_size, history, contract["data"]["observation_dim"]), dtype=np.float32)
     history_previous_actions = np.zeros((batch_size, history, 29), dtype=np.float32)
+    policy_source = np.zeros((batch_size, history + 1, 29), dtype=np.float32) if include_source_history else None
     history_valid_mask = np.zeros((batch_size, history), dtype=np.bool_)
     history_ego_motion = np.zeros((batch_size, history, 3), dtype=np.float32)
     history_ego_valid = np.zeros((batch_size, history, 1), dtype=np.bool_)
@@ -301,6 +309,9 @@ def _collate_pretraining_sequences(samples, batch_size: int, contract: Mapping[s
         if origin:
             previous_action[row] = raw["actions"][origin - 1]
             previous_residual[row] = raw["residuals"][origin - 1]
+            if policy_source is not None:
+                count = min(origin, history + 1)
+                policy_source[row, -count:] = raw["source_actions"][origin - count:origin]
         history_start = max(0, origin - history)
         history_count = origin - history_start
         if history_count:
@@ -332,6 +343,7 @@ def _collate_pretraining_sequences(samples, batch_size: int, contract: Mapping[s
     return PretrainingBatch(
         history_observations=as_tensor(history_observations),
         history_previous_actions=as_tensor(history_previous_actions),
+        policy_source_action_history=None if policy_source is None else as_tensor(policy_source),
         history_valid_mask=as_tensor(history_valid_mask),
         history_ego_motion=as_tensor(history_ego_motion),
         history_ego_valid=as_tensor(history_ego_valid),
@@ -340,6 +352,8 @@ def _collate_pretraining_sequences(samples, batch_size: int, contract: Mapping[s
         previous_action=as_tensor(previous_action), previous_residual=as_tensor(previous_residual),
         observation_mask=as_tensor(observation_mask), transition_mask=as_tensor(transition_mask), origins=tuple(origins),
     )
+
+
 def select_pretraining_batch(batch: PretrainingBatch, index: slice) -> PretrainingBatch:
     values = {}
     for item in fields(batch):
@@ -347,5 +361,5 @@ def select_pretraining_batch(batch: PretrainingBatch, index: slice) -> Pretraini
         if item.name == "sequence":
             values[item.name] = {key: tensor[index] for key, tensor in value.items()}
         else:
-            values[item.name] = value[index]
+            values[item.name] = value[index] if value is not None else None
     return PretrainingBatch(**values)

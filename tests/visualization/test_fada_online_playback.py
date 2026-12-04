@@ -201,6 +201,42 @@ _ONLINE = {
 }
 
 
+def test_v14_recording_preserves_saved_route_and_outlives_five_minutes(policy, checkpoint_file):
+    from omegaconf import OmegaConf
+    from unilab.assets import ASSETS_ROOT_PATH
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = OmegaConf.merge(_cfg(None), OmegaConf.load(root / "conf/distill/recording_profile/figure_eight.yaml"))
+    cfg.video_recording.enabled = True
+    cfg.video_recording.duration_s = 300.
+    cfg.demo.footprints.enabled = False
+    env = _FakeEnv(np.random.default_rng(0))
+    env.cfg.commands = cfg.env.commands
+    wrapped = _FakeWrappedEnv(env, env._rng)
+    deps = _deps(policy, env, wrapped, checkpoint_file)
+
+    def create_env(*args, env_cfg_override, **kwargs):
+        env.cfg.max_episode_seconds = env_cfg_override["max_episode_seconds"]
+        return env
+
+    deps["create_env"] = create_env
+    session, _, _ = create_fada_playback_session(
+        playback_cfg=_playback_cfg(checkpoint_file), cfg=cfg, root_dir=root, device="cpu", deps=deps,
+    )
+    try:
+        assert env.cfg.max_episode_seconds > cfg.video_recording.duration_s
+        eight = session.command_program
+        assert (eight.segment_steps, eight.total_control_steps, eight.ctrl_dt) == (40, 2080, .02)
+        with np.load(ASSETS_ROOT_PATH / "demo_commands" / "gerono_v14.npz", allow_pickle=False) as archive:
+            np.testing.assert_array_equal(eight.reference_points, archive["reference_points"])
+            cycle = np.repeat(archive["commands"], 40, axis=0)
+        actual = np.stack([eight.command_at_control_step(k) for k in range(2081)])
+        np.testing.assert_array_equal(actual[:-1], cycle)
+        np.testing.assert_array_equal(actual[-1], cycle[0])
+    finally:
+        session.close()
+
+
 def test_disabled_preserves_checkpoint_actions_and_parameters(policy, checkpoint_file):
     env = _FakeEnv(np.random.default_rng(0))
     wrapped = _FakeWrappedEnv(env, env._rng)

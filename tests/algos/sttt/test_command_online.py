@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import replace
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 
 from test_latent_world_model import captured_query, parts, pose, sequence
 from unilab.algos.torch.sttt.path_following.collection import CommandStart, CommandWindow, integrate_command_window
+from unilab.algos.torch.sttt.path_following.command_evaluation import _write_calibration_window
 from unilab.algos.torch.sttt.path_following.planner_lora import adapter_parameters
 from unilab.algos.torch.sttt.world_model.checkpoint import LoadedWorldModel
 from unilab.algos.torch.sttt.world_model.command_online import CommandLoRAUpdater, CommandOnlineConfig
@@ -68,6 +70,16 @@ def test_delayed_command_window_uses_execution_actor_post_wm_and_resumes_exactly
         torch.as_tensor(window.sequence['actions'])[None]), atol=0, rtol=0)
     assert first.diagnostics['action_count'] == 1 and first.action_loss > 0.
     assert first.diagnostics['exec_version'] == 0 and first.diagnostics['new_version'] == 1
+    logfile = tmp_path / 'calibration.windows.jsonl'
+    with logfile.open('x') as stream:
+        _write_calibration_window(stream, window, first)
+        logged = json.loads(logfile.read_text())
+    assert logged['end_ns'] - logged['start_ns'] == round(1e9 * learner.ctrl_dt * learner.window_steps)
+    measured = torch.tensor(logged['measured_delta'])
+    torch.testing.assert_close(measured, torch.as_tensor(window.measured_delta).to(measured))
+    scale = measured.new_tensor([learner.config.motion_xy_tolerance_m] * 2 + [learner.config.motion_yaw_tolerance_rad])
+    prefit = torch.tensor(logged['wm_prefit_real_actions_delta'])
+    assert ((prefit - measured) / scale).square().mean().item() == pytest.approx(logged['motion_loss'])
     theta1 = learner.solver.theta.clone()
     assert not torch.equal(theta0, theta1)
     # Solver and WM can advance while an entire real window continues to execute at v0.

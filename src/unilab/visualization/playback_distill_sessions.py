@@ -455,6 +455,10 @@ def create_fada_playback_session(
                     profile=official_profile if official_profile is not None else legacy_profile,
                     spec=architecture, device=device_name,
                 )
+                if legacy_profile is not None:
+                    legacy_profile = command_setup.execution_profile
+                else:
+                    official_profile = command_setup.execution_profile
             elif path_mode == "planner_wm_lora":
                 from unilab.algos.torch.sttt.path_following.planner_runtime import prepare_planner_path_following
 
@@ -519,6 +523,13 @@ def create_fada_playback_session(
         env_cfg_override = build_legacy_playback_env_override(legacy_profile, env_cfg_override)
     if playback_cfg.keyboard:
         log("Keyboard playback reset: standing command with zero base velocity.")
+    demo = getattr(getattr(cfg, "demo", None), "figure_eight", None)
+    recording = getattr(cfg, "video_recording", None)
+    if (demo is not None and demo.enabled and recording is not None and recording.enabled
+            and recording.duration_s is not None):
+        env_cfg_override["max_episode_seconds"] = max(
+            float(env_cfg_override.get("max_episode_seconds") or 0.), float(recording.duration_s) + 1.,
+        )
     env = create_env(
         cfg,
         num_envs=int(playback_cfg.num_envs),
@@ -533,7 +544,6 @@ def create_fada_playback_session(
         if prepare_rollout_branch:
             env.prepare_isolated_rollout_branch()
         command_program = None
-        demo = getattr(getattr(cfg, "demo", None), "figure_eight", None)
         if demo is not None and bool(getattr(demo, "enabled", False)):
             from unilab.visualization.demo_commands import (
                 FigureEightCommandConfig,
@@ -545,6 +555,7 @@ def create_fada_playback_session(
                     width_m=float(demo.width_m), height_m=float(demo.height_m),
                     speed_m_s=float(demo.speed_m_s),
                     segment_duration_s=float(demo.segment_duration_s),
+                    source=getattr(demo, "source", "analytic"),
                 ),
                 ctrl_dt=float(env.cfg.ctrl_dt),
                 prediction_horizon=(architecture.prediction_horizon if architecture is not None else 1),

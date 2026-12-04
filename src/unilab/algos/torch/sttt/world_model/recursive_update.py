@@ -118,16 +118,9 @@ class RecursiveUpdate:
         self._p_bound = float(self.P[0, 0])
         self.version = 0
 
-    @torch.no_grad()
-    def update(self, jacobian: torch.Tensor, residual: torch.Tensor, theta_exec: torch.Tensor) -> dict[str, float]:
-        """Assimilate the measured (real minus command) error at its actual execution point."""
-        n, device = self.layout.numel, self.theta.device
-        j = _fp32_input(jacobian, (3, n), device)
-        e = _fp32_input(residual, (3,), device)
-        executed = _fp32_input(theta_exec, (n,), device)
-        with torch.autocast(device.type, enabled=False):
-            rebased = e + j @ (self.theta - executed)
-            u = self.P @ j.T
+    def _bounded_step(self, j, rebased, u):
+        """Shared step solve for U = P Jᵀ; leaves the information matrix untouched."""
+        with torch.autocast(device_type=j.device.type, enabled=False):
             ju = j @ u
             ju = .5 * ju + .5 * ju.T
             gram = u.T @ u
@@ -157,6 +150,26 @@ class RecursiveUpdate:
                     if step_norm <= self.max_step_norm:
                         break
                 sigma_sq *= 2.
+        return step, step_norm, sigma_sq, v
+
+    @torch.no_grad()
+    def trial_from_prior(self, jacobian: torch.Tensor, residual: torch.Tensor):
+        """Repeat the solve with initial P = I/ridge without allocating P or publishing a step."""
+        j = _fp32_input(jacobian, (3, self.layout.numel), self.theta.device)
+        e = _fp32_input(residual, (3,), self.theta.device)
+        step, norm, sigma_sq, _ = self._bounded_step(j, e, j.T / self.ridge)
+        return j @ step, norm, sigma_sq
+
+    @torch.no_grad()
+    def update(self, jacobian: torch.Tensor, residual: torch.Tensor, theta_exec: torch.Tensor) -> dict[str, float]:
+        """Assimilate the measured (real minus command) error at its actual execution point."""
+        n, device = self.layout.numel, self.theta.device
+        j = _fp32_input(jacobian, (3, n), device)
+        e = _fp32_input(residual, (3,), device)
+        executed = _fp32_input(theta_exec, (n,), device)
+        with torch.autocast(device_type=device.type, enabled=False):
+            rebased = e + j @ (self.theta - executed)
+            step, step_norm, sigma_sq, v = self._bounded_step(j, rebased, self.P @ j.T)
 
             new_theta = self.theta + step
             drop = v.square().sum(dim=0)

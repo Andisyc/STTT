@@ -29,6 +29,7 @@ _TRAINING_DEFAULTS = {
     "microbatch_size": None,
 }
 _LOSS_KEYS = {"free_nats", "kl_scale", "reconstruction_scale", "motion_scale", "risk_scale", "overshoot_scale", "kl_balance", "prior_reconstruction_scale", "window_scale",
+              "action_consistency_scale",
               "motion_velocity_tolerance", "motion_yaw_rate_tolerance", "window_xy_tolerance", "window_yaw_tolerance"}
 
 
@@ -115,10 +116,13 @@ def _restore_rng(state: Mapping[str, Any], device: torch.device) -> None:
 
 def _validate(model: LatentWorldModel, sampler, indices: list[int], *,
               batch_size: int, device: torch.device, seed: int, loss_config: dict[str, float],
-              require_windows: bool = True) -> dict[str, Any]:
+              require_windows: bool = True, policy_rollout=None) -> dict[str, Any]:
     random_state, was_training = _rng_state(device), model.training
     totals: dict[str, float] = {}
     statistics = {key: 0. for key in PREDICTION_STATISTICS}
+    if policy_rollout is not None:
+        from .losses import ACTION_STATISTICS
+        statistics.update(dict.fromkeys(ACTION_STATISTICS, 0.))
     rows = 0
     try:
         torch.manual_seed(seed)
@@ -126,7 +130,8 @@ def _validate(model: LatentWorldModel, sampler, indices: list[int], *,
         with torch.no_grad():
             for offset in range(0, len(indices), batch_size):
                 selected = indices[offset:offset + batch_size]
-                losses = pretraining_loss(model, sampler.sample_indices(selected, device=device), **loss_config)
+                losses = pretraining_loss(model, sampler.sample_indices(selected, device=device),
+                                          policy_rollout=policy_rollout, **loss_config)
                 if any(not bool(torch.isfinite(value)) for value in losses.values()):
                     raise ValueError("non-finite validation world-model loss")
                 for key, value in losses.items():
@@ -157,6 +162,29 @@ def _validate(model: LatentWorldModel, sampler, indices: list[int], *,
                   risk_false_negative_rate=missed / positives if positives else None,
                   low_risk_event_fraction=missed / low if low else None,
                   risk_validation_available=positives > 0)
+    if policy_rollout is not None:
+        for group in ("action", "action_early", "action_late"):
+            count = int(statistics[group + "_count"])
+            result[group + "_count"] = count
+            result[group + "_rmse"] = math.sqrt(statistics[group + "_squared_error_sum"] / count) if count else None
+        if result["action_count"] == 0:
+            raise ValueError("validation crops have no next policy decisions")
+        result["action_loss"] = statistics["action_squared_error_sum"] / result["action_count"]
+        for name, denominator, unit in (
+            ("window_xy", "window_xy_count", "_m"), ("window_yaw", "window_xy_count", "_rad"),
+            ("joint_position", "proprio_count", "_rad"), ("joint_velocity", "proprio_count", "_rad_s"),
+            ("gyro", "proprio_count", "_rad_s"), ("gravity", "proprio_count", ""),
+        ):
+            count = statistics["first10_" + denominator]
+            result[f"first10_{name}_rmse{unit}"] = (
+                math.sqrt(statistics[f"first10_{name}_squared_error_sum"] / count) if count else None)
+        result["first10_window_count"] = int(statistics["first10_window_xy_count"])
+        n = statistics["first10_motion_count"]
+        result["first10_yaw_rate_rmse_rad_s"] = (
+            math.sqrt(statistics["first10_motion_yaw_rate_squared_error_sum"] / n) if n else None)
+        result["first10_yaw_rate_bias_rad_s"] = statistics["first10_motion_yaw_rate_error_sum"] / n if n else None
+        n = result["first10_window_count"]
+        result["first10_window_yaw_bias_rad"] = statistics["first10_window_yaw_error_sum"] / n if n else None
     result["selection_score"] = max(
         result["window_xy_rmse_m"] / loss_config.get("window_xy_tolerance", .01),
         result["window_yaw_rmse_rad"] / loss_config.get("window_yaw_tolerance", .02),
@@ -169,7 +197,8 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
     """Fit logged actions to their physical outcomes; resume exact update state."""
     started_at = perf_counter()
     raw = OmegaConf.to_container(cfg, resolve=True, enum_to_str=True) if isinstance(cfg, DictConfig) else dict(cfg)
-    if not isinstance(raw, dict) or set(raw) - {"data", "model", "training", "device", "seed", "output_dir"}:
+    if not isinstance(raw, dict) or set(raw) - {"data", "model", "training", "device", "seed", "output_dir",
+                                                "policy_checkpoint", "response_selection"}:
         raise ValueError("unknown world-model training config fields")
     if "data" not in raw or not raw.get("output_dir"):
         raise ValueError("explicit data split and output_dir are required")
@@ -201,6 +230,23 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
     if output.exists() and not output.is_dir():
         raise NotADirectoryError(output)
     train_dirs, validation_dirs = _directories(data["train_dirs"], root), _directories(data["validation_dirs"], root)
+    supervised = loss_config.get("action_consistency_scale", 0.) > 0
+    policy_path = baseline_path = None
+    if supervised:
+        from .nominal_data import is_nominal_capture
+        selector = raw.get("response_selection")
+        if (not raw.get("policy_checkpoint") or not isinstance(selector, Mapping)
+                or set(selector) != {"baseline_checkpoint"} or not selector["baseline_checkpoint"]):
+            raise ValueError("action-supervised WM pretraining requires policy_checkpoint and response_selection.baseline_checkpoint")
+        policy_path = _resolve(raw["policy_checkpoint"], root).resolve(strict=True)
+        baseline_path = _resolve(selector["baseline_checkpoint"], root).resolve(strict=True)
+        if baseline_path in {output / "best.pt", output / "last.pt"} or output / "response_candidates" in baseline_path.parents:
+            raise ValueError("baseline must be a fixed checkpoint outside this run's exports")
+        for directory in (*train_dirs, *validation_dirs):
+            if not is_nominal_capture(directory):
+                raise ValueError(f"not a verified nominal capture: {directory}")
+    elif raw.get("response_selection") is not None or raw.get("policy_checkpoint") is not None:
+        raise ValueError("the Planner pretraining preset requires a positive action_consistency_scale")
     if set(train_dirs) & set(validation_dirs) or any(a in b.parents or b in a.parents for a in train_dirs for b in validation_dirs):
         raise ValueError("training and validation must be disjoint whole-capture directories")
     print(json.dumps({"phase": "wm_index_start", "train_captures": len(train_dirs),
@@ -211,7 +257,8 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
     contract = contracts[0]
     if any(candidate != contract for candidate in contracts[1:]):
         raise ValueError("training/validation capture source, normalization or physical contracts differ")
-    sampler_options = {"rollout_windows": integers["rollout_windows"], "cache_size": integers["cache_size"]}
+    sampler_options = {"rollout_windows": integers["rollout_windows"], "cache_size": integers["cache_size"],
+                       "include_source_history": supervised}
     sampler = PretrainingSequenceSampler(train_dirs, seed=seed, **sampler_options)
     validation_sampler = PretrainingSequenceSampler(validation_dirs, seed=seed, **sampler_options)
     train_sources, train_hashes = _data_sources(train_dirs, "train", sampler.state_dict()["index"])
@@ -244,6 +291,12 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
         key: value for key, value in training.items()
         if key not in {"max_updates", "resume_checkpoint"} and not (key == "microbatch_size" and value is None)
     }}
+    if supervised:
+        from unilab.algos.torch.distill.fada.frozen_tracker import checkpoint_digest
+        signature["response_selection"] = {
+            "protocol": "nominal_rolling_action_v1", "teacher_sha256": contract["source"]["checkpoint_sha256"],
+            "baseline_sha256": checkpoint_digest(baseline_path),
+        }
     torch.manual_seed(seed)
     resumed_state: dict[str, Any] = {}
     if training["resume_checkpoint"] is not None and training["initial_checkpoint"] is not None:
@@ -289,14 +342,27 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
                 existing_best_step = existing["training_state"].get("optimizer_steps")
             del existing
     optimizer_steps = _positive_integer(resumed_state.get("optimizer_steps", 0), "optimizer_steps", zero=True)
-    if optimizer_steps >= max_updates:
+    if optimizer_steps > max_updates or (optimizer_steps == max_updates and not supervised):
         raise ValueError("training.max_updates must exceed the completed resume update count")
     history = list(resumed_state.get("history", []))
     best_metric, best_step = resumed_state.get("best_metric"), resumed_state.get("best_step")
     best_state = resumed_state.get("best_state_dict")
     model.configure_observation_loss(contract["source"]["preprocessing"])
+    policy_rollout = None
+    if supervised:
+        from ..path_following.pretraining import build_policy_rollout
+        policy_rollout = build_policy_rollout(model, contract, policy_path, device=device)
+        # Reject an incompatible comparator before spending the training budget.
+        baseline = load_world_model(baseline_path, expected_contract=contract, device=device)
+        # Use identical crop partition and RNG for baseline and candidate physical metrics.
+        baseline_validation = _validate(
+            baseline.model, validation_sampler, validation_indices,
+            batch_size=training["microbatch_size"] or batch_size, device=device, seed=validation_seed,
+            policy_rollout=policy_rollout, loss_config=loss_config)
+        del baseline
     learner = WorldModelLearner(model, {**training, "learning_rate": learning_rate, "weight_decay": weight_decay,
-                                       "gradient_clip_norm": gradient_clip}, loss_config, updates=optimizer_steps)
+                                       "gradient_clip_norm": gradient_clip}, loss_config, updates=optimizer_steps,
+                                policy_rollout=policy_rollout)
     optimizer = learner.optimizer
     if resumed_state:
         optimizer.load_state_dict(resumed_state["optimizer_state"])
@@ -324,7 +390,8 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
 
     print(json.dumps({"phase": "wm_replay_load_start", "train_starts": sampler.num_starts}), flush=True)
     replay_started_at = perf_counter()
-    sampler.preload()
+    if optimizer_steps < max_updates:
+        sampler.preload()
     print(json.dumps({"phase": "wm_replay_ready", "seconds": perf_counter() - replay_started_at}), flush=True)
 
     first_update = optimizer_steps + 1
@@ -354,13 +421,21 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
             print(json.dumps({"phase": "wm_validation_start", "optimizer_steps": optimizer_steps,
                               "samples": len(validation_indices)}), flush=True)
             validation_started_at = perf_counter()
-            validation = _validate(model, validation_sampler, validation_indices, batch_size=batch_size,
-                                   device=device, seed=validation_seed, loss_config=loss_config)
+            validation = _validate(model, validation_sampler, validation_indices,
+                                   batch_size=learner.microbatch_size if supervised else batch_size,
+                                   device=device, seed=validation_seed, loss_config=loss_config,
+                                   policy_rollout=policy_rollout)
             train_metrics = {key: value for key, value in losses.items()
                              if key not in {"window_xy_squared_error_sum", "window_xy_count"}}
             history.append({"optimizer_steps": optimizer_steps, "train": train_metrics, "validation": validation})
             metric = validation["selection_score"]
-            if best_metric is None or metric < best_metric:
+            if supervised:
+                candidate = output / "response_candidates" / str(optimizer_steps) / "last.pt"
+                save_training_checkpoint(candidate, model, contract, run_id=run_id, training_state={
+                    "trainer_version": 4, "run_id": run_id, "optimizer_steps": optimizer_steps,
+                    "training_signature": signature, "validation": validation})
+                history[-1]["candidate_checkpoint"] = str(candidate)
+            elif best_metric is None or metric < best_metric:
                 best_metric, best_step = metric, optimizer_steps
                 best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
                 improved = True
@@ -386,6 +461,14 @@ def train_world_model(cfg: DictConfig | Mapping[str, Any], *, root_dir: str | Pa
         if improved:
             export_best(model)
     model.eval()
+    if supervised:
+        from .response_selection import select_response_checkpoint
+        selection = select_response_checkpoint(history=history, output=output, run_id=run_id, contract=contract,
+            baseline=baseline_path, baseline_validation=baseline_validation, policy_checkpoint=policy_path,
+            root=root, seed=seed, loss_config=loss_config)
+        return {"checkpoint_path": str(last_path), "best_checkpoint_path": str(best_path),
+                "history": history, "optimizer_steps": optimizer_steps, "best_step": selection["best_step"],
+                "selection": selection, "validation": history[-1]["validation"], "contract": contract}
     return {"checkpoint_path": str(last_path), "best_checkpoint_path": str(best_path),
             "history": history, "optimizer_steps": optimizer_steps, "best_step": best_step,
             "best_prediction_score": best_metric, "validation": history[-1]["validation"], "contract": contract}

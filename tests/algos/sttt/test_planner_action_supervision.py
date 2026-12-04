@@ -1,11 +1,12 @@
 """Numerical Planner/Tracker I/O and gradient checks; no simulation or training."""
 import math
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
 import torch
 
-from test_latent_world_model import legacy_case, model_config, parts
+from test_latent_world_model import legacy_case, model_config, parts, sequence
 from unilab.algos.torch.distill.fada.official_playback import OfficialFADAPlaybackController
 from unilab.algos.torch.distill.fada.playback import FADAPlaybackController
 from unilab.algos.torch.distill.fada.runtime_policy import invoke_fada_idm, invoke_fada_planner
@@ -13,8 +14,12 @@ from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTracker
 from unilab.algos.torch.sttt.path_following.planner_lora import adapter_parameters, inject_planner_lora, inject_wm_lora
 from unilab.algos.torch.sttt.path_following.planner_losses import action_consistency_loss, identification_loss, planner_control_loss
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
+from unilab.algos.torch.sttt.world_model.action_supervision import build_policy_start_history, rolling_action_consistency_loss
+from unilab.algos.torch.sttt.world_model.learner import WorldModelLearner
+from unilab.algos.torch.sttt.world_model.losses import pretraining_loss
 from unilab.algos.torch.sttt.world_model.model import LatentWorldModel
 from unilab.algos.torch.sttt.world_model.planner_diagnostics import identification_metrics
+from unilab.algos.torch.sttt.world_model.pretraining_data import collate_pretraining_sequences, select_pretraining_batch
 
 
 @pytest.fixture(params=["official", "legacy"])
@@ -176,3 +181,131 @@ def test_control_loss_uses_same_horizon_scale_for_stage_and_continuation():
     assert loss.item() == pytest.approx((1/3 + .5 * 4/3 + .25 * 6) / 2)
     loss.backward()
     assert continuation.grad.item() == pytest.approx(.25 / 2)
+
+
+def _policy_crops(rollout, record, origins, steps=4):
+    raw = sequence(steps=steps)
+    for key in ("observations", "commands", "source_actions", "actions"):
+        values = record[key][0].detach()
+        length = steps + int(key == "observations")
+        raw[key] = values[torch.arange(length) % len(values)].numpy()
+    # Measured physical action can include interventions; it is NOT the teacher label.
+    raw["actions"] = raw["actions"] + .7
+    contract = {"data": {"window_steps": 1, "history_length": rollout.spec.history_length,
+                         "observation_dim": rollout.spec.obs_dim, "command_dim": rollout.spec.command_dim}}
+    return collate_pretraining_sequences([("episode", raw, t) for t in origins], contract,
+                                         rollout_windows=steps, include_source_history=True)
+
+
+def test_offline_rolling_history_matches_playback_and_backpropagates_earlier_frames(decisions):
+    rollout, queries, _, record = decisions
+    crop = _policy_crops(rollout, record, [0, 2])
+    obs, source, valid = build_policy_start_history(crop, rollout)
+    for row, t in enumerate((0, 2)):
+        torch.testing.assert_close(obs[row], queries[t].observation_history[0])
+        torch.testing.assert_close(source[row], queries[t].action_history[0])
+        torch.testing.assert_close(valid[row], queries[t].history_valid_mask[0])
+    torch.testing.assert_close(crop.previous_action[1], record["actions"][0, 1] + .7)
+    crop = select_pretraining_batch(crop, slice(0, 1))
+    for key in ("observations", "source_actions", "commands"):
+        crop.sequence[key].requires_grad_()
+    prediction = crop.sequence["observations"][:, 1:].detach().clone()
+    prediction[:, 0, :64] += .4
+    prediction[..., 64:] += 2.7  # perturb every decoded legacy clock, including unedited frames
+    prediction.requires_grad_()
+    actual = rolling_action_consistency_loss(rollout, crop, prediction)
+    differences = []
+    for t, query in enumerate(queries[1:], 1):
+        imagined = query.observation_history.clone()
+        # Only o[1] differs. At decisions 2 and 3 it is not the newest frame.
+        imagined[:, -t, :64] = prediction[:, 0, :64]
+        with torch.no_grad():
+            target = _playback_action(rollout, query, query.observation_history)
+        differences.append((_playback_action(rollout, query, imagined) - target).square().mean())
+    expected = torch.stack(differences).mean()
+    assert actual["action_count"] == 3 and sum(differences[1:]).item() > 0
+    torch.testing.assert_close(actual["action_loss"], expected, atol=1e-9, rtol=2e-4)
+    expected_grad, = torch.autograd.grad(expected, prediction)
+    actual["action_loss"].backward()
+    torch.testing.assert_close(prediction.grad[:, 0], expected_grad[:, 0], atol=1e-8, rtol=2e-4)
+    assert prediction.grad[:, 0].abs().sum() > 0
+    assert not prediction.grad[:, -1].any() and not prediction.grad[..., 64:].any()
+    assert all(p.grad is None for p in rollout.policy.parameters())
+    assert all(crop.sequence[key].grad is None for key in ("observations", "source_actions", "commands"))
+
+
+def test_offline_action_mask_keeps_last_executed_decision_but_never_crosses_boundary(decisions):
+    rollout, _, _, record = decisions
+    batch = _policy_crops(rollout, record, [0, 2, 3])
+    for key, index in (("terminal", 1), ("is_first", 2)):
+        boundary = batch.sequence[key].clone()
+        boundary[0, index] = True
+        cropped = replace(batch, sequence={**batch.sequence, key: boundary})
+        prediction = cropped.sequence["observations"][:, 1:].clone().requires_grad_()
+        with torch.no_grad():
+            prediction[0, 1:] += 20.
+            prediction[1, 1:] += 20.
+            prediction[2] += 20.
+        actual = rolling_action_consistency_loss(rollout, cropped, prediction)
+        assert actual["action_count"].item() == 2
+        assert actual["action_loss"].item() == pytest.approx(0., abs=1e-11)
+        tail = select_pretraining_batch(cropped, slice(2, 3))
+        empty = rolling_action_consistency_loss(rollout, tail, prediction[2:])
+        assert empty["action_count"].item() == 0
+        empty["action_loss"].backward()
+        assert not prediction.grad.any()
+
+
+def test_offline_action_update_matches_global_decision_weighted_gradient(decisions):
+    rollout, _, _, record = decisions
+    batch = _policy_crops(rollout, record, [0, 2, 3])  # 3, 1, 0 valid decisions
+    # Eliminate dependence of decoded predictions on categorical draws without
+    # changing the actual policy, optimizer, masks, or action-to-decoder derivative.
+    with torch.no_grad():
+        for head in rollout.model.proprio_decoder.output_heads:
+            head.weight.zero_()
+    weights = dict(reconstruction_scale=0., kl_scale=0., prior_reconstruction_scale=0.,
+                   overshoot_scale=0., motion_scale=0., risk_scale=0., action_consistency_scale=2.)
+    expected = rolling_action_consistency_loss(rollout, batch, torch.zeros_like(batch.sequence["observations"][:, 1:]))
+    gradients = []
+    for split in (1, 3):
+        model = deepcopy(rollout.model)
+        trainer = WorldModelLearner(model, {"microbatch_size": split, "batch_size": 3, "learning_rate": .001,
+                                            "gradient_clip_norm": 1e6}, weights, policy_rollout=rollout)
+        biases = [head.bias for head in model.proprio_decoder.output_heads]
+        trainer.optimizer.register_step_pre_hook(
+            lambda *_: gradients.append(torch.cat([bias.grad.detach().clone() for bias in biases])))
+        result = trainer.update(batch)
+        assert result["action_count"] == 4
+        assert result["loss"] == pytest.approx(2. * expected["action_loss"].item(), rel=2e-4, abs=1e-10)
+    assert gradients[0].abs().sum() > 0
+    torch.testing.assert_close(gradients[0], gradients[1], atol=1e-8, rtol=2e-4)
+
+
+def test_policy_supervision_reuses_physical_prior_and_reports_ten_tick_endpoint(decisions):
+    rollout, _, _, record = decisions
+    batch = _policy_crops(rollout, record, [0], steps=12)
+    # Zero predicted motion; first 10 real increments total +0.10m. The final
+    # two errors must affect training but not the deployment endpoint.
+    with torch.no_grad():
+        for parameter in rollout.model.motion_head.parameters():
+            parameter.zero_()
+    batch.sequence["path_delta"].zero_()
+    batch.sequence["path_delta"][:, :10, 0] = .01
+    batch.sequence["path_delta"][:, 10:, 0] = .3
+    batch.sequence["window_delta"][:, 0] = torch.tensor([.7, 0., 0.])
+    with torch.no_grad():
+        rng = torch.get_rng_state()
+        physical = pretraining_loss(rollout.model, batch)
+        after_physical = torch.get_rng_state()
+        torch.set_rng_state(rng)
+        supervised = pretraining_loss(rollout.model, batch, policy_rollout=rollout, action_consistency_scale=2.)
+    assert torch.equal(torch.get_rng_state(), after_physical)
+    for key in physical.keys() - {"loss"}:
+        torch.testing.assert_close(supervised[key], physical[key], rtol=0., atol=0.)
+    torch.testing.assert_close(supervised["loss"], physical["loss"] + 2. * supervised["action_loss"])
+    assert supervised["first10_proprio_count"] == 10 and supervised["proprio_count"] == 12
+    assert supervised["first10_window_xy_count"] == 1
+    assert supervised["first10_window_xy_squared_error_sum"].item() == pytest.approx(.1 ** 2)
+    assert supervised["window_xy_squared_error_sum"].item() == pytest.approx(.7 ** 2)
+    assert (supervised["action_early_count"].item(), supervised["action_late_count"].item()) == (5, 6)

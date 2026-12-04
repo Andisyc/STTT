@@ -356,17 +356,45 @@ def test_wm_only_launcher_compose_and_real_help(tmp_path):
         spec.loader.exec_module(launcher)
         policy = tmp_path / "policy.pt"
         policy.touch()
-        for split, parent in (("train", "capture/nominal/train"), ("validation", "validation/heldout")):
+        baseline = tmp_path / "baseline.pt"
+        baseline.touch()
+        # Real composed physical profile, including dormant added_mass_kg=3.0.
+        from unilab.algos.torch.sttt.path_following.pretraining import capture_configuration
+        from unilab.algos.torch.sttt.world_model.nominal_data import is_nominal_capture
+        source = OmegaConf.to_container(capture_configuration(ROOT, policy, source_overrides=[], seed=1),
+                                        resolve=True, enum_to_str=True)
+        assert not source["env"]["runtime_payload"]["enabled"] and source["env"]["runtime_payload"]["added_mass_kg"] == 3.
+        for split, parent in (("train", "capture/other/train"), ("validation", "validation/heldout")):
             directory = tmp_path / parent
             directory.mkdir(parents=True)
             (directory / "metadata.json").write_text(json.dumps({"transition_count": 10}))
-            (directory / "capture.json").write_text(json.dumps({"split": split, "episode_ids": [split]}))
-        command = launcher.training_command(tmp_path, policy, tmp_path / "output", "uv", stage="wm")
+            (directory / "capture.json").write_text(json.dumps({"split": split, "episode_ids": [split], "source_config": source}))
+            assert is_nominal_capture(directory)
+        for case in ("payload", "friction", "other-condition", "no-config", "no-sidecar", "observed-payload"):
+            directory = tmp_path / "capture/nominal" / case
+            directory.mkdir(parents=True)
+            (directory / "metadata.json").write_text(json.dumps({"transition_count": 100}))
+            record = {"episode_ids": ["train"], "condition": "nominal", "source_config": copy.deepcopy(source)}
+            if case == "payload":
+                record["source_config"]["env"]["runtime_payload"]["enabled"] = True
+            elif case == "friction":
+                record["source_config"]["env"]["domain_rand"]["randomize_ground_friction"] = True
+            elif case == "other-condition":
+                record["condition"] = "payload"
+            elif case == "no-config":
+                del record["source_config"]
+            elif case == "observed-payload":
+                record["payload_events"] = [{"transition_id": 2, "active": True, "added_mass_kg": 3.}]
+            if case != "no-sidecar":
+                (directory / "capture.json").write_text(json.dumps(record))
+            assert not is_nominal_capture(directory)
+        command = launcher.training_command(tmp_path, policy, tmp_path / "output", "uv", stage="wm", baseline_wm=baseline)
         assert command[3] == "scripts/train_latent_world_model.py"
         with initialize_config_dir(version_base="1.3", config_dir=str(ROOT / "conf/sttt")):
             cfg = compose(config_name="planner_wm_pretraining", overrides=command[5:])
         assert cfg.device == "cuda" and cfg.training.microbatch_size == 256
-        assert list(cfg.data.train_dirs) == [str(tmp_path / "capture/nominal/train")]
+        assert cfg.policy_checkpoint == str(policy) and cfg.response_selection.baseline_checkpoint == str(baseline)
+        assert list(cfg.data.train_dirs) == [str(tmp_path / "capture/other/train")]
         assert list(cfg.data.validation_dirs) == [str(tmp_path / "validation/heldout")]
         assert not (tmp_path / "output").exists()
         result = subprocess.run(["uv", "run", "--no-sync", "scripts/launch_latent_pretraining.py", "--help"],

@@ -6,9 +6,12 @@ import math
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+
+from unilab.assets import ASSETS_ROOT_PATH
 
 LEGACY_CONTRACT = "g1_fada_state_v2"
 LEGACY_LAYOUT = (("gyro", 3), ("gravity", 3), ("dof_pos", 29), ("dof_vel", 29), ("gait_phase", 2))
@@ -111,10 +114,27 @@ def validate_execution_preprocessing(value: Mapping[str, Any]) -> dict[str, Any]
     return validate_official_fada_preprocessing(value)
 
 
+def _local_scene_file(value: str) -> str:
+    """Relocate missing packaged assets without replacing custom scene files."""
+    _, marker, suffix = value.rpartition("/src/unilab/assets/")
+    if marker and Path(value).is_absolute() and not Path(value).exists():
+        relative = Path(suffix)
+        if not relative.is_absolute() and ".." not in relative.parts:
+            local = ASSETS_ROOT_PATH / relative
+            if local.is_file():
+                return str(local)
+    return value
+
+
 def build_legacy_playback_env_override(profile: LegacyFADAPlaybackProfile, overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Restore the source env, allowing only explicit task-condition overrides."""
     result = deepcopy(dict(profile.source_profile["environment_config"]))
     scene = result.get("scene")
+    if isinstance(scene, dict):
+        if "model_file" in scene:
+            scene["model_file"] = _local_scene_file(scene["model_file"])
+        if "fragment_files" in scene:
+            scene["fragment_files"] = [_local_scene_file(path) for path in scene["fragment_files"]]
     if isinstance(scene, dict) and "task_poles" in scene:
         if scene["task_poles"] != []:
             raise ValueError("legacy scene.task_poles must be an empty list; active task poles are unsupported")
@@ -125,6 +145,7 @@ def build_legacy_playback_env_override(profile: LegacyFADAPlaybackProfile, overr
         del result["slope_evaluation"]
     reward = result.get("reward_config")
     if isinstance(reward, dict):
+        reward["gait_frequency"] = profile.gait_frequency
         # Retired reward knobs do not belong to the current reward constructor.
         # Preserve source weights, gait frequency and termination thresholds.
         for key in (

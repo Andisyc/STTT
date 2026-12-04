@@ -2,9 +2,14 @@ defaults:
   - latent_world_model
   - _self_
 
-# Offline physical-model fitting only: no environment, A, FiLM, PPO or Planner updates.
+# Physical pretraining uses recorded transitions only; nominal MuJoCo is for selection.
+policy_checkpoint: null
+response_selection:
+  baseline_checkpoint: outputs/planner_wm_20261127_210733/best.pt
 device: cuda
 training:
   max_updates: 10000
   batch_size: 1024
   microbatch_size: 256
+  loss:
+    action_consistency_scale: 1.0

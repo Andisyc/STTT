@@ -1,0 +1,8 @@
+{
+  "source": "eval_protocol.json",
+  "primary": "Report all nine 6.4 s prescribed runs per arm, each completion/physical termination/time-limit truncation and exposure time. Do not pool unequal duration windows or impute post-event scores.",
+  "complete_cases": "Secondary: compare all three arms on identical full runs completed by all, disclose case IDs and the original failure counts. Give every original per-seed/command result with actual and nominal window counts.",
+  "fixed_prefix_windows": 8,
+  "prefix_meaning": "Secondary zero-termination prefix: use the first original 1.6 s (one full declared command knot) of every one of the nine runs without changing a single command or rerunning. Selected before inspecting direct outcomes, after OAT and STTT. Only aggregate if all three arms have all eight windows in all nine runs; otherwise mark unavailable. Do not shorten again.",
+  "supersedes": "The already dispatched compressed-knot eval_short_protocol.json also ran; it is a distinct command schedule, not a prefix, and excluded entirely from the requested analysis. The final evaluation runner reproduces the original schedules only."
+}

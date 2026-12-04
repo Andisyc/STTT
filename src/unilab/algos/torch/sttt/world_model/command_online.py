@@ -15,14 +15,71 @@ import torch
 
 from unilab.algos.torch.sttt.geometry import wrap_to_pi
 from unilab.algos.torch.sttt.path_following.collection import CommandWindow
-from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
+from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout, _frozen_model
 from unilab.algos.torch.sttt.path_following.planner_lora import (
     adapter_parameters, inject_planner_lora, inject_wm_lora,
 )
 from unilab.algos.torch.sttt.path_following.planner_losses import action_consistency_loss, identification_loss
 from .checkpoint import LoadedWorldModel, canonical_contract
 from .model import LatentWorldModel, WorldModelConfig
+from .motion import motion_prefix
 from .recursive_update import RecursiveUpdate, build_parameter_layout
+from .reference import categorical_probs, categorical_sample
+from .types import LatentState
+
+
+def _action_tick_comparison(wm_old, wm_new, sim_old, sim_new):
+    """Rows are aligned control ticks; columns retain deployed ENV joint order."""
+    sim_old, sim_new = (torch.as_tensor(x, device=wm_old.device, dtype=wm_old.dtype) for x in (sim_old, sim_new))
+    if not (wm_old.ndim == 2 and wm_old.shape == wm_new.shape == sim_old.shape == sim_new.shape):
+        raise ValueError('action comparisons require four matching [tick,joint] arrays')
+    predicted, measured = wm_new - wm_old, sim_new - sim_old
+    def rms(x):
+        return x.square().mean(-1).sqrt()
+    den = predicted.norm(dim=-1) * measured.norm(dim=-1)
+    cosine = ((predicted * measured).sum(-1) / den).clamp(-1, 1)
+    rows = zip(predicted.tolist(), measured.tolist(), rms(predicted).tolist(), rms(measured).tolist(),
+               rms(predicted - measured).tolist(), cosine.tolist(), (den > 0).tolist(),
+               rms(wm_old - sim_old).tolist(), rms(wm_new - sim_new).tolist(), strict=True)
+    return [{'tick': i, 'wm_delta': p, 'sim_delta': m, 'wm_delta_rms': pr, 'sim_delta_rms': mr,
+             'delta_error_rms': err, 'delta_cosine': cos if valid else None,
+             'old_action_error_rms': old, 'new_action_error_rms': new}
+            for i, (p, m, pr, mr, err, cos, valid, old, new) in enumerate(rows, 1)]
+
+
+@torch.no_grad()
+def _velocity_transmission(model, belief, measured, alternate, field, rng, tick_rng, original):
+    """Keep the original branch fixed; intervene only on its 29 measured joint velocities."""
+    swapped = measured.clone()
+    swapped[:, field] = alternate[:, field]
+    target = swapped[:, field] - measured[:, field]
+    motion, flag = measured.new_zeros((1, 3)), measured.new_zeros((1, 1))
+    embeddings = [model.encoder(frame, motion, flag, flag) for frame in (measured, swapped)]
+    logits = [model.posterior_net(belief, x) for x in embeddings]
+    probs = [categorical_probs(x, model.config.unimix) for x in logits]
+    # Pair each row by using the very same uniform draws on both sides. Row zero
+    # is the original diagnostic draw; only the posterior draw varies across rows.
+    draws = 1024
+    codes, velocities = [], []
+    for x in logits:
+        rng.set_state(tick_rng)
+        state = categorical_sample(x.expand(draws, -1, -1), model.config.unimix, generator=rng)
+        codes.append(state.argmax(-1))
+        velocities.append(model.decode(LatentState(state, belief.expand(draws, -1)))[:, field])
+    torch.testing.assert_close(codes[0][:1], original.state.argmax(-1))
+    changes = (codes[1] != codes[0]).sum(-1)
+    delta = velocities[1] - velocities[0]
+    def rms(x):
+        return x.square().mean().sqrt().item()
+    return {'draws': draws, 'actual_velocity_delta_rms': rms(target),
+            'encoder_delta_rms': rms(embeddings[1] - embeddings[0]),
+            'posterior_mean_group_tv': (probs[1] - probs[0]).abs().sum(-1).mean().item() / 2,
+            'draws_with_changed_code': int((changes > 0).sum()),
+            'original_draw_changed_groups': int(changes[0]),
+            'original_draw_decoded_delta_rms': rms(delta[:1]),
+            'decoded_mean_delta_rms': rms(delta.mean(0)),
+            'paired_velocity_delta_error_rms': rms(delta - target),
+            'same_code_max_decode_diff': delta[changes == 0].abs().max().item() if (changes == 0).any() else None}
 
 
 @dataclass(frozen=True)
@@ -76,6 +133,23 @@ def _sha256(value: str) -> str:
     if not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
         raise ValueError("command learner requires the SHA-256 identities of the WM and calibrated Tracker")
     return value
+
+
+def checkpoint_gait_frequency(payload: Mapping[str, Any]) -> float:
+    if not isinstance(payload, Mapping) or payload.get('format') != 'sttt_command_wm_lora':
+        raise ValueError("expected a command Planner/WM checkpoint")
+    version = payload.get('schema_version')
+    if type(version) is not int:
+        raise ValueError("unsupported command Planner/WM checkpoint version")
+    if version == 1:  # Original runs always used the source clock.
+        hz = payload['contract']['source']['source_profile']['gait_frequency']
+    elif version == 2:
+        hz = payload.get('deployment_gait_frequency_hz')
+    else:
+        raise ValueError("unsupported command Planner/WM checkpoint version")
+    if type(hz) not in (int, float) or not math.isfinite(hz) or hz <= 0:
+        raise ValueError("invalid checkpoint deployment gait frequency")
+    return float(hz)
 
 
 class CommandLoRAUpdater:
@@ -157,7 +231,7 @@ class CommandLoRAUpdater:
         return (s.observation_history, s.action_history, s.history_valid_mask), {
             'ego_motion': s.ego_motion, 'ego_valid': s.ego_valid, 'ego_age_s': s.ego_age_s}
 
-    def _fit_wm(self, window: CommandWindow, batch: dict[str, torch.Tensor], seed: int) -> dict[str, float]:
+    def _fit_wm(self, window: CommandWindow, batch: dict[str, torch.Tensor], seed: int) -> dict[str, Any]:
         args, kwargs = self._history(window)
         generator = self._generator(seed)
         start = self.rollout.encode_command_start(*args, batch['commands'][:, 0], **kwargs, generator=generator)
@@ -179,36 +253,186 @@ class CommandLoRAUpdater:
         finally:
             self.model_optimizer.zero_grad(set_to_none=True)
         return {'wm_loss': float(loss.detach()), 'body_loss': float(losses['body_loss'].detach()),
+                'wm_prefit_real_actions_delta': losses['motion_prediction'][0, 0].detach().tolist(),
                 'motion_loss': float(losses['motion_loss'].detach()), 'action_loss': float(action['action_loss'].detach()),
                 'action_count': int(action['action_count']), 'wm_grad_norm': float(norm)}
 
-    def _prediction(self, window, commands, seed, *, jacobian, source_phases):
+    def _prediction(self, window, commands, seed, *, jacobian, source_phases, prior_seed=None):
         args, kwargs = self._history(window)
         if source_phases is not None:
             kwargs['source_phases'] = source_phases
+        if prior_seed is not None:
+            kwargs['prior_generator'] = self._generator(prior_seed)
         generator = self._generator(seed)
         if jacobian:
             return self.rollout.linearize_command_window(*args, commands, **kwargs, generator=generator,
                                                           parameters=self._ordered_actor)
         with torch.no_grad():
             result = self.rollout.run_command_window(*args, commands, **kwargs, generator=generator)
-            return result.window_displacement[0], None
+            return result.window_displacement[0], result.actions[0]
 
     @torch.inference_mode(False)
     @torch.enable_grad()
-    def predict_heldout(self, window: CommandWindow, theta: torch.Tensor, *, direction: torch.Tensor | None = None,
-                        seed: int) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Paired held-out forecasts with fixed WM/Tracker, without changing published or solver state."""
+    def _forecast_at(self, window, theta, seed, *, jacobian, prior_seed=None):
         self._require_pair()
         commands = torch.as_tensor(window.sequence['commands'], device=self.rollout.device, dtype=self.rollout.dtype)[None]
         phases = None if self.rollout.spec.family != 'legacy' else torch.as_tensor(
             window.sequence['observations'][:-1, 64:66], device=commands.device, dtype=commands.dtype)[None]
         self.layout.copy_to_(self._actor, theta)
         try:
-            motion, jacobian = self._prediction(window, commands, seed, jacobian=direction is not None, source_phases=phases)
-            return motion, None if direction is None else jacobian @ direction.to(jacobian)
+            return self._prediction(window, commands, seed, jacobian=jacobian, source_phases=phases, prior_seed=prior_seed)
         finally:
             self.layout.copy_to_(self._actor, self.solver.theta)
+
+    def predict_heldout(self, window: CommandWindow, theta: torch.Tensor, *, direction: torch.Tensor | None = None,
+                        seed: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Paired held-out forecasts with fixed WM/Tracker, without changing published or solver state."""
+        motion, jacobian = self._forecast_at(window, theta, seed, jacobian=direction is not None)
+        return motion, None if direction is None else jacobian @ direction.to(jacobian)
+
+    @torch.no_grad()
+    def _second_action_group_swaps(self, window, theta, frame, seed, expected_actions, *, velocity_from=None):
+        """Compare second-tick observations with policy history and phase fixed."""
+        rollout = self.rollout
+        histories, ego = self._history(window)
+        commands = torch.as_tensor(window.sequence['commands'][:2], device=rollout.device, dtype=rollout.dtype)
+        phase = None if rollout.spec.family != 'legacy' else commands.new_tensor(
+            window.sequence['observations'][1:2, 64:66])
+        groups = (rollout.preprocessing['observation_layout'] if phase is not None else
+                  (('gyro', 3), ('dof_pos', 29), ('dof_vel', 29), ('gravity', 3)))
+        measured = commands.new_tensor(frame[None])
+        rng = self._generator(seed)
+        start = rollout.encode_command_start(*histories, commands[:1], **ego, generator=rng)
+        self.layout.copy_to_(self._actor, theta)
+        try:
+            with _frozen_model(self.model), _frozen_model(self.policy.idm):
+                tick_rng = rng.get_state()
+                source, env, _, latent = rollout._imagine_step(start.latent, *histories, commands[:1], generator=rng)
+                torch.testing.assert_close(env[0], expected_actions[0], atol=1e-6, rtol=1e-5)
+                # Condition on this MuJoCo branch's body frame only (no extra odometry).
+                # Use the same transition, recurrent belief and categorical draw as the prior.
+                rng.set_state(tick_rng)
+                posterior, _, _ = self.model.posterior(start.latent, env, measured, generator=rng)
+                torch.testing.assert_close(posterior.belief, latent.belief)
+                obs, actions, valid = rollout.advance_history(*histories, self.model.decode(latent),
+                                                             source, commands[:1], next_source_phase=phase)
+                def query():
+                    return rollout.policy_step(obs, actions, valid, commands[1:2])[1]
+                torch.testing.assert_close(query()[0], expected_actions[1], atol=1e-6, rtol=1e-5)
+                latest = obs[:, -1]
+                predicted = latest.clone()
+                posterior_body = self.model.decode(posterior)
+                latest[:, :64] = posterior_body[:, :64]
+                posterior_action = query()
+                latest.copy_(predicted)
+                velocities = {}
+                transmission = None
+                swaps = {}
+                offset = 0
+                for name, width in groups:
+                    field = slice(offset, offset + width)
+                    offset += width
+                    if name == 'dof_vel':
+                        velocities = {'mujoco': measured[0, field], 'prior': predicted[0, field],
+                                      'posterior': posterior_body[0, field]}
+                        if velocity_from is not None:
+                            transmission = _velocity_transmission(self.model, posterior.belief, measured,
+                                measured.new_tensor(velocity_from[None]), field, rng, tick_rng, posterior)
+                    if name != 'gait_phase':
+                        latest[:, field] = measured[:, field]
+                        swaps[name] = query()
+                        latest[:, field] = predicted[:, field]
+                latest[:, :64] = measured[:, :64]  # Legacy phase is external; official body is exactly 64D.
+                swaps['all'] = query()
+                return swaps, posterior_action, velocities, transmission
+        finally:
+            self.layout.copy_to_(self._actor, self.solver.theta)
+
+    def probe_committed_step(self, window, diagnostics, after_env_actions, second_frames):
+        """Compare the same physical and imagined policy change at every ENV action tick."""
+        version, after = self.actor_snapshot()
+        if version != diagnostics['new_version'] or version != window.actor_version + 1:
+            raise ValueError('probe requires the just-committed synchronous window')
+        before, seed = window.theta_exec, diagnostics['seed']
+        linear_origin, j = self._forecast_at(window, before, seed, jacobian=True)
+        old, wm_old = self._forecast_at(window, before, seed, jacobian=False)
+        new, wm_new = self._forecast_at(window, after, seed, jacobian=False)
+        ticks = _action_tick_comparison(wm_old, wm_new, window.sequence['actions'], after_env_actions)
+        group_scores = {}
+        decoder_pair = None
+        transmission = None
+        if second_frames is not None:
+            old_swaps, post_old, vel_old, transmission = self._second_action_group_swaps(
+                window, before, second_frames[0], seed, wm_old, velocity_from=second_frames[1])
+            new_swaps, post_new, vel_new, _ = self._second_action_group_swaps(window, after, second_frames[1], seed, wm_new)
+            post_score, = _action_tick_comparison(post_old, post_new, window.sequence['actions'][1:2],
+                                                   after_env_actions[1:2])
+            delta = {k: vel_new[k] - vel_old[k] for k in vel_old}
+            truth = delta['mujoco']
+            def rms(x):
+                return x.square().mean().sqrt().item()
+            delta_report = {'new_minus_old': {k: v.tolist() for k, v in delta.items()},
+                            'mujoco_rms': rms(truth)}
+            for k in ('prior', 'posterior'):
+                v = delta[k]
+                norm = v.norm() * truth.norm()
+                delta_report[k] = {'rms': rms(v), 'error_rms': rms(v - truth),
+                                   'cosine': (v.dot(truth) / norm).item() if norm > 0 else None}
+            reconstruction = {branch: {k: rms(vel[k] - vel['mujoco']) for k in ('prior', 'posterior')}
+                              for branch, vel in (('old', vel_old), ('new', vel_new))}
+            decoder_pair = {'tick': 2, 'seed': seed, 'dof_vel_rmse_observation_units': reconstruction,
+                            'dof_vel_delta_observation_units': delta_report,
+                            'env_action': {'prior': ticks[1], 'posterior': {**post_score, 'tick': 2}}}
+            for group, old_action in old_swaps.items():
+                score, = _action_tick_comparison(old_action, new_swaps[group], window.sequence['actions'][1:2],
+                                                 after_env_actions[1:2])
+                group_scores[group] = {**score, 'tick': 2}
+        swap = group_scores.pop('all', None)
+        j = j.to(self.solver.theta)
+        torch.testing.assert_close(old, linear_origin, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(linear_origin, linear_origin.new_tensor(diagnostics['prediction_exec']),
+                                   atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(j @ (after - before), j.new_tensor(diagnostics['Jd']), atol=1e-7, rtol=1e-5)
+        trial, norm, variance = self.solver.trial_from_prior(j, j.new_tensor(diagnostics['rebased_error']))
+        change = new - old
+        change[2] = wrap_to_pi(change[2])
+        return {'wm_forward_before': old.tolist(), 'wm_forward_after': new.tolist(),
+                'env_action_ticks': ticks, 'second_tick_measured_body': swap,
+                'second_tick_measured_groups': group_scores,
+                'second_tick_decoder_pair': decoder_pair,
+                'second_tick_velocity_transmission': transmission,
+                'wm_forward_change': change.tolist(), 'initial_P_Jd': trial.tolist(),
+                'step_norm': diagnostics['step_norm'], 'initial_P_step_norm': norm,
+                'sigma_sq': diagnostics['sigma_sq'], 'initial_P_sigma_sq': variance}
+
+    @torch.no_grad()
+    def probe_executed_actions(self, window, after_actions, seed):
+        """Replay both ENV action sequences with one posterior and common prior draws."""
+        self._require_pair()
+        if self.published_version != window.actor_version + 1:
+            raise ValueError('action replay requires the just-calibrated WM')
+        old, new = (torch.as_tensor(a, device=self.rollout.device, dtype=self.rollout.dtype)
+                    for a in (window.sequence['actions'], after_actions))
+        if old.shape != new.shape or old.shape != (self.window_steps, self.rollout.spec.action_dim):
+            raise ValueError('expected two complete windows of executed ENV actions')
+        args, kwargs = self._history(window)
+        rng = self._generator(seed)
+        start = self.rollout.encode_command_start(*args, window.start.command, **kwargs, generator=rng)
+        draws = rng.get_state()
+        endpoints = []
+        with _frozen_model(self.model):
+            for actions in (old, new):
+                latent = start.latent
+                rng.set_state(draws)
+                motions = []
+                for action in actions[:, None, :].unbind():
+                    motions.append(self.model.motion(latent, action))
+                    latent, _ = self.model.prior(latent, action, generator=rng)
+                endpoints.append(motion_prefix(torch.stack(motions, 1))[0, -1])
+        change = endpoints[1] - endpoints[0]
+        change[2] = wrap_to_pi(change[2])
+        return {'wm_executed_actions_before': endpoints[0].tolist(), 'wm_executed_actions_after': endpoints[1].tolist(),
+                'wm_executed_actions_change': change.tolist(), 'executed_action_delta_rms': (new-old).square().mean().sqrt().item()}
 
     @torch.enable_grad()
     def update_window(self, window: CommandWindow) -> CommandUpdateResult:
@@ -309,7 +533,8 @@ class CommandLoRAUpdater:
         self._require_pair()
         if self.published_version != self.solver.version:
             raise RuntimeError("publish the completed command pair before saving")
-        payload = {'format': 'sttt_command_wm_lora', 'schema_version': 1, 'contract': self.contract,
+        payload = {'format': 'sttt_command_wm_lora', 'schema_version': 2, 'contract': self.contract,
+            'deployment_gait_frequency_hz': self.rollout.profile.gait_frequency,
             'tracker_sha256': self.tracker_sha256, 'wm_sha256': self.wm_sha256,
             'model_config': self.model.model_config, 'config': asdict(self.config),
             'wm_targets': list(self.wm_targets), 'planner_targets': list(self.planner_targets),
@@ -334,9 +559,11 @@ class CommandLoRAUpdater:
         payload = torch.load(path, map_location='cpu', weights_only=True)
         keys = {'format', 'schema_version', 'contract', 'tracker_sha256', 'wm_sha256', 'model_config', 'config',
                 'wm_targets', 'planner_targets', 'wm_state', 'wm_optimizer', 'wm_updates', 'solver'}
-        if (not isinstance(payload, dict) or set(payload) != keys or payload['format'] != 'sttt_command_wm_lora'
-                or type(payload['schema_version']) is not int or payload['schema_version'] != 1):
-            raise ValueError("expected a versioned command Planner/WM checkpoint")
+        hz = checkpoint_gait_frequency(payload)
+        if payload['schema_version'] == 2:
+            keys.add('deployment_gait_frequency_hz')
+        if set(payload) != keys:
+            raise ValueError("incomplete command Planner/WM checkpoint")
         contract = canonical_contract(payload['contract'])
         if (contract != canonical_contract(expected_contract) or payload['tracker_sha256'] != tracker_sha256
                 or payload['wm_sha256'] != wm_sha256):
@@ -361,6 +588,8 @@ class CommandLoRAUpdater:
         model = LatentWorldModel(model_config).to(device=device, dtype=dtype)
         updater = cls(LoadedWorldModel(model, contract, {}), rollout_factory(model), config,
                       tracker_sha256=tracker_sha256, wm_sha256=wm_sha256)
+        if updater.rollout.profile.gait_frequency != hz:
+            raise ValueError("command checkpoint deployment gait frequency differs from rollout")
         if (list(updater.wm_targets) != payload['wm_targets'] or list(updater.planner_targets) != payload['planner_targets']):
             raise ValueError("saved command adapter targets differ from the architecture")
         updater.model.load_state_dict(state, strict=True)

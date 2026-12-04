@@ -1,0 +1,7 @@
+{
+  "parent": "eval_protocol.json",
+  "change": "Set windows_per_knot to 2 for all four knots of every schedule (1.6 s/run). Preserve all three schedules, all seeds, reset prelude and warmup, grid endpoints, all command values, interpolation semantics and scoring. Require all nine complete matched runs for any aggregate across arms.",
+  "windows_per_knot": 2,
+  "reason": "Declared following OAT termination or truncation in the original 6.4 s smooth_mixed trial (seed 3), before evaluating direct or STTT. Original full-length trial is retained for every seed and arm with terminal flags; short results cannot replace the original stability endpoint. No adaptive horizon or survivor-only headline.",
+  "on_failure": "Report incomplete coverage and terminal event; no headline aggregate for a protocol with missing windows."
+}

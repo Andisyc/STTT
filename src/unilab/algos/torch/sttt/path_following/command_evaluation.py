@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import random
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +37,7 @@ class Phase:
         return eight.command_at_control_step(step) if self.command is None else self.command
 
 
-def command_schedule(commands, steps_per_command, eight):
+def command_schedule(commands, steps_per_command, eight, *, approach_s):
     commands = np.asarray(commands, dtype=float)
     if commands.ndim != 2 or commands.shape[1] != 3 or not np.isfinite(commands).all():
         raise ValueError('calibration_commands requires finite [vx, vy, yaw_rate] rows')
@@ -45,7 +47,11 @@ def command_schedule(commands, steps_per_command, eight):
         raise ValueError('calibration requires forward, sideways and both turn directions')
     if type(steps_per_command) is not int or steps_per_command < 1:
         raise ValueError('each calibration command requires a positive integral number of ticks')
+    if not np.isfinite(approach_s) or approach_s <= 0:
+        raise ValueError('approach_s must be finite and positive')
+    approach_steps = max(1, int(np.ceil(approach_s / eight.ctrl_dt - 1e-9)))
     return [*(Phase('calibration', steps_per_command, cmd, i) for i, cmd in enumerate(commands)),
+            Phase('straight_approach', approach_steps, np.array([.33, 0., 0.]), None),
             Phase('gerono_first_pass', eight.total_control_steps, None, None),
             *(Phase('old_command_retest', steps_per_command, cmd, i) for i, cmd in enumerate(commands))]
 
@@ -55,7 +61,7 @@ def frozen_schedule(controller, arm, phases):
     if arm != 'adapted':
         controller.freeze_for_evaluation()
     for phase in phases:
-        if phase.kind == 'gerono_first_pass' and arm == 'adapted':
+        if phase.kind == 'straight_approach' and arm == 'adapted':
             controller.freeze_for_evaluation()
         if phase.kind != 'calibration' or arm != 'adapted':
             if not controller.frozen or controller.backlog or controller.updated_windows != controller.admitted_windows:
@@ -117,8 +123,8 @@ class VelocityPI:
 
 def _load_check(session, mass):
     active, _, actual = _payload(session.info)
-    if not active or not np.isclose(actual, mass, rtol=1e-6, atol=0):
-        raise ValueError(f'expected a fixed attached {mass} kg load on every executed interval, observed {actual}')
+    if active != (mass > 0) or not np.isclose(actual, mass, rtol=1e-6, atol=0):
+        raise ValueError(f'expected fixed {mass} kg payload, observed active={active}, mass={actual}')
     state = session.env.state
     if np.any(state.terminated) or np.any(state.truncated):
         raise RuntimeError('physical episode terminated or truncated before the end of the prescribed protocol')
@@ -135,11 +141,11 @@ def _configuration(cfg, root, files, seed):
                        'official_playback.profile_path': files['profile']['path'] if 'profile' in files else None,
                        'training.play_use_checkpoint_profile': 'profile' not in files,
                        'path_following.checkpoint_path': files['wm']['path'],
-                       'path_following.tracker_checkpoint_path': files['tracker']['path'],
+                       'path_following.tracker_checkpoint_path': files['tracker']['path'] if 'tracker' in files else None,
                        'path_following.pose.odometry_source': cfg.pose_source,
                        'online_adaptation.enabled': False, 'demo.figure_eight.enabled': False,
                        'demo.footprints.enabled': False, 'video_recording.enabled': False,
-                       'env.runtime_payload.enabled': True, 'env.runtime_payload.added_mass_kg': cfg.payload_kg,
+                       'env.runtime_payload.enabled': cfg.payload_kg > 0, 'env.runtime_payload.added_mass_kg': cfg.payload_kg,
                        'env.runtime_payload.attach_time_s': 0., 'algo.seed': seed, 'training.seed': seed}.items():
         OmegaConf.update(node, key, value, force_add=True)
     if (node.training.task_name != 'G1WalkFlat' or node.training.sim_backend != 'mujoco' or
@@ -154,7 +160,10 @@ def _configuration(cfg, root, files, seed):
 def _session(node, files, root, device, deps, seed):
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
+    if str(device) == 'cpu':
+        torch.default_generator.manual_seed(seed)
+    else:
+        torch.manual_seed(seed)
     playback = RslRlPlaybackConfig(task='G1WalkFlat', load_run='-1', checkpoint=None, action_mode='policy',
         policy_obs_mode='actor', algo_log_name='distill', log_root=None, num_envs=1,
         checkpoint_path=files['policy']['path'], keyboard=False)
@@ -198,7 +207,7 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
     commands = np.asarray(cfg.calibration_commands, dtype=float)
     eight = FigureEightCommandProgram.from_config(FigureEightCommandConfig(**cfg.figure_eight), ctrl_dt=dt)
     eight.validate_environment(session.env.cfg, keyboard=False)
-    phases = command_schedule(commands, cfg.windows_per_command * updater.window_steps, eight)
+    phases = command_schedule(commands, cfg.windows_per_command * updater.window_steps, eight, approach_s=cfg.approach_s)
     if np.any(commands < limits[0]) or np.any(commands > limits[1]):
         raise ValueError('calibration command exceeds the deployed environment bounds')
     pi = VelocityPI(cfg.velocity_pi, limits, ctl.config.pose.max_pose_age_s) if arm == 'velocity_pi' else None
@@ -288,6 +297,133 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
             'velocity_axes': ['body_vx_m_s', 'body_vy_m_s', 'yaw_rate_rad_s'], 'learning_resources': resources,
             'full_calibration_coverage': ctl.updated_windows == expected_updates and ctl.rejected_windows == 0,
             'complete': True}
+
+
+def _write_calibration_window(stream, window, result):
+    times = window.sequence['timestamps_ns']
+    row = {'start_ns': int(times[0]), 'end_ns': int(times[-1]), **result.diagnostics}
+    print(json.dumps(row, allow_nan=False), file=stream, flush=True)
+
+
+def _gerono_configuration(cfg, root):
+    files = {}
+    for name, path in (('policy', cfg.policy_checkpoint), ('tracker', cfg.tracker_checkpoint_path),
+                       ('wm', cfg.world_model_checkpoint)):
+        if not path:
+            raise ValueError(f'missing {name} checkpoint')
+        files[name] = {'path': str((root / path).resolve(strict=True))}
+    node = _configuration(cfg, root, files, cfg.seed)
+    node.path_following.deployment_gait_frequency_hz = cfg.deployment_gait_frequency_hz
+    return node, files
+
+
+def _gerono_route(session, cfg):
+    route = FigureEightCommandProgram.from_config(FigureEightCommandConfig(**cfg.figure_eight),
+                                                   ctrl_dt=session.env.cfg.ctrl_dt)
+    route.validate_environment(session.env.cfg, keyboard=False)
+    return route
+
+
+def _advance_gerono(session, cfg, route, steps):
+    ctl = session.controller
+    for step in range(steps):
+        session.set_external_command(route.command_at_control_step(step)[None, :])
+        session.step_once()
+        _load_check(session, cfg.payload_kg)
+        if ctl.collector.at_boundary and ctl.backlog:
+            ctl.flush_learning()
+
+
+def calibrate_gerono_lap(cfg, *, root_dir):
+    """Calibrate on exactly one command-table cycle; export only a complete run."""
+    root = Path(root_dir)
+    if not cfg.output_checkpoint:
+        raise ValueError('set output_checkpoint to a new file')
+    output = root / cfg.output_checkpoint
+    if output.exists():
+        raise FileExistsError(output)
+    node, files = _gerono_configuration(cfg, root)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    log_path = output.with_suffix('.windows.jsonl')
+    print(f'Calibration window log: {log_path}', flush=True)
+    with log_path.open('x', encoding='utf-8') as stream, _session(node, files, root, cfg.device, None, cfg.seed) as session:
+        ctl = session.controller
+        ctl.on_update = partial(_write_calibration_window, stream)
+        route = _gerono_route(session, cfg)
+        windows, remainder = divmod(route.total_control_steps, ctl.updater.window_steps)
+        if not windows or remainder:
+            raise ValueError('Gerono cycle must contain a whole number of calibration windows')
+        print(f'Calibrating one {route.duration_s:g}s lap, gait={session.env.cfg.reward_config.gait_frequency:g} Hz', flush=True)
+        _advance_gerono(session, cfg, route, route.total_control_steps)
+        ctl.freeze_for_evaluation()
+        if ctl.updated_windows != windows or ctl.rejected_windows:
+            raise RuntimeError(f'incomplete calibration: {ctl.updated_windows}/{windows} windows updated')
+        ctl.updater.save(output)
+    return output
+
+
+def probe_gerono_window(cfg, *, root_dir):
+    """Reconstruct one logged update, then measure its physical effect without exporting weights."""
+    from .command_evaluation_probe import _physical_pair, direction_score
+
+    root = Path(root_dir)
+    with (root / cfg.calibration_log).open(encoding='utf-8') as stream:
+        original = next((row for row in map(json.loads, stream) if row['window_id'] == cfg.window_id), None)
+    if original is None or cfg.pose_source != 'simulation':
+        raise ValueError('select an existing logged Gerono window and simulation odometry')
+    node, files = _gerono_configuration(cfg, root)
+    with _session(node, files, root, cfg.device, None, cfg.seed) as session:
+        draws = cfg.get('planner_update_samples', 0)
+        if type(draws) is not int or draws < 0 or draws == 1:
+            raise ValueError('planner_update_samples must be zero (disabled) or at least two')
+        comparison = {'draws': draws} if draws else None
+        action_replay = {} if cfg.get('replay_wm_actions', False) else None
+        velocity_swap = {}
+        ctl = session.controller
+        route = _gerono_route(session, cfg)
+        h = ctl.updater.window_steps
+        start = cfg.window_id * h
+        if not 0 <= start <= route.total_control_steps - h:
+            raise ValueError('window is outside the calibration lap')
+        _advance_gerono(session, cfg, route, start)
+        commands = np.stack([route.command_at_control_step(i) for i in range(start, start + h)])
+        after_env_actions = np.empty((h, *session.env.action_space.shape), dtype=np.float32)
+        policy_frames = np.empty((2, h, ctl.playback.spec.obs_dim), dtype=np.float32)
+        second_frames = policy_frames[:, 1] if h >= 2 else None
+        window, before, after = _physical_pair(session, commands, ctl.updater.actor_snapshot()[1], None, cfg,
+                                               after_env_actions=after_env_actions, policy_frames=policy_frames,
+                                               sample_comparison=comparison, action_replay=action_replay,
+                                               velocity_swap=velocity_swap)
+        diagnostics = ctl.last_update.diagnostics
+        times = window.sequence['timestamps_ns']
+        if (int(times[0]), int(times[-1])) != (original['start_ns'], original['end_ns']):
+            raise ValueError('replayed window timestamps differ from calibration log')
+        for key in ('sequence_id', 'window_id', 'exec_version', 'old_version', 'new_version', 'seed',
+                    'command_delta', 'measured_delta', 'Jd', 'step_norm'):
+            np.testing.assert_allclose(diagnostics[key], original[key], rtol=1e-5, atol=1e-7,
+                                       err_msg=f'original calibration mismatch: {key}')
+        result = {'window_id': window.window_id, 'start_ns': int(times[0]), 'end_ns': int(times[-1]),
+                'exec_version': window.actor_version, 'new_version': diagnostics['new_version'],
+                **ctl.updater.probe_committed_step(window, diagnostics, after_env_actions, second_frames),
+                **ctl.updater.probe_executed_actions(window, after_env_actions, diagnostics['seed']),
+                **direction_score(before, after, window.command_delta, np.asarray(original['Jd']),
+                                  np.asarray(ctl.updater.config.axis_weights))}
+        result['per_tick_velocity_swap'] = velocity_swap
+        if h >= 2:
+            np.testing.assert_allclose(velocity_swap['action_delta_error_rms'][1],
+                                       result['second_tick_measured_groups']['dof_vel']['delta_error_rms'],
+                                       rtol=1e-5, atol=1e-7)
+        if cfg.get('velocity_readout', False):
+            from .velocity_readout_probe import evaluate_readout
+            reference = result['second_tick_decoder_pair']['dof_vel_delta_observation_units']['new_minus_old']
+            result['velocity_readout'] = evaluate_readout(session, cfg, route, window,
+                [window.sequence['actions'], after_env_actions], policy_frames, diagnostics['seed'], reference)
+        if action_replay is not None:
+            np.testing.assert_allclose(action_replay['wm_change'], result['wm_forward_change'], atol=1e-7)
+            result['mujoco_wm_actions'] = action_replay
+        if comparison is not None:
+            result['mean_sample_update'] = comparison
+        return result
 
 
 def run_command_evaluation(cfg, *, root_dir=None, playback_deps=None):

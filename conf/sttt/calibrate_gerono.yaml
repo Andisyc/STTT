@@ -1,0 +1,15 @@
+defaults:
+  - override hydra/job_logging: stdout
+  - _self_
+
+policy_checkpoint: null
+tracker_checkpoint_path: null
+world_model_checkpoint: null
+output_checkpoint: null
+deployment_gait_frequency_hz: null
+pose_source: simulation
+payload_kg: 3.0
+device: cpu
+seed: 0
+source_overrides: []
+figure_eight: {source: mixup_0kg_long, width_m: 4.0, height_m: 2.0, speed_m_s: 0.3, segment_duration_s: 0.8}

@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
 from torch.nn import functional as F
 
 from .model import LatentWorldModel
-from .motion import window_motion
+from .motion import motion_prefix, window_motion
 from .reference import categorical_probs
 from .types import LatentState
 
 if TYPE_CHECKING:
+    from ..path_following.latent_rollout import PlannerTrackerRollout
     from .pretraining_data import PretrainingBatch
 
 
@@ -23,6 +25,12 @@ PREDICTION_STATISTICS = (
     "joint_position_squared_error_sum", "joint_velocity_squared_error_sum",
     "gyro_squared_error_sum", "gravity_squared_error_sum", "proprio_count",
     "risk_positive_count", "risk_label_count", "risk_low_count", "risk_missed_count",
+)
+
+ACTION_STATISTICS = (
+    *(f"{prefix}_{field}" for prefix in ("action", "action_early", "action_late")
+      for field in ("squared_error_sum", "count")),
+    *("first10_" + key for key in PREDICTION_STATISTICS if not key.startswith("risk_")),
 )
 
 
@@ -47,6 +55,26 @@ def _motion_error(prediction: torch.Tensor, target: torch.Tensor,
     return ((prediction - target.detach()) / tolerance).square().mean(-1)
 
 
+@torch.no_grad()
+def _first10_endpoint(prediction, target, motion_valid, window_target, endpoint):
+    """Displacement at exactly +10, not the average over all window endpoints."""
+    if prediction.shape[1] < 10:
+        zero = prediction.new_zeros(())
+        return {"first10_window_xy_count": endpoint.new_zeros((), dtype=torch.long),
+                "first10_window_xy_squared_error_sum": zero, "first10_window_yaw_squared_error_sum": zero,
+                "first10_window_yaw_error_sum": zero}
+    dense = motion_valid[:, :10].all(1)
+    valid = dense | endpoint.any(1)
+    # Dense yaw preserves winding. If any tick is missing, only an explicit
+    # valid [0,10] measured window can supply the displacement label.
+    measured = torch.where(dense[:, None], motion_prefix(target[:, :10])[:, -1],
+                           torch.where(endpoint[..., None], window_target, 0.).sum(1))
+    error = torch.where(valid[:, None], motion_prefix(prediction[:, :10])[:, -1] - measured, 0.)
+    return {"first10_window_xy_count": valid.sum(), "first10_window_xy_squared_error_sum": error[:, :2].square().sum(),
+            "first10_window_yaw_squared_error_sum": error[:, 2].square().sum(),
+            "first10_window_yaw_error_sum": error[:, 2].sum()}
+
+
 def world_model_loss(
     model: LatentWorldModel, batch: Mapping[str, torch.Tensor], *, free_nats: float = 1.,
     kl_scale: float = 1., reconstruction_scale: float = 1., motion_scale: float = 1.,
@@ -58,9 +86,14 @@ def world_model_loss(
     initial_previous_action: torch.Tensor | None = None,
     observation_mask: torch.Tensor | None = None,
     transition_mask: torch.Tensor | None = None,
+    action_objective: Callable[[torch.Tensor], dict[str, torch.Tensor]] | None = None,
+    action_consistency_scale: float = 0.,
 ) -> dict[str, torch.Tensor]:
     """Fit logged ENV actions, with step-local motion and composed window targets."""
-    weights = (free_nats, kl_scale, reconstruction_scale, motion_scale, risk_scale, overshoot_scale, prior_reconstruction_scale, window_scale)
+    weights = (free_nats, kl_scale, reconstruction_scale, motion_scale, risk_scale, overshoot_scale,
+               prior_reconstruction_scale, window_scale, action_consistency_scale)
+    if action_consistency_scale and action_objective is None:
+        raise ValueError("positive action_consistency_scale requires a frozen policy rollout")
     if any(not math.isfinite(value) or value < 0 for value in weights) or not 0 <= kl_balance <= 1:
         raise ValueError("loss weights must be finite nonnegative and kl_balance in [0,1]")
     tolerances = (motion_velocity_tolerance, motion_yaw_rate_tolerance,
@@ -130,7 +163,8 @@ def world_model_loss(
         open_logits.append(logits)
         predicted_observations.append(model.decode(latent))
     motion_prediction = torch.stack(predicted_motion, 1)
-    prior_error = (torch.stack(predicted_observations, 1) - observations[:, 1:].detach()) * model.proprio_loss_weight
+    open_observations = torch.stack(predicted_observations, 1)
+    prior_error = (open_observations - observations[:, 1:].detach()) * model.proprio_loss_weight
     prior_reconstruction = _masked_mean(prior_error.square().mean(-1), transition_valid)
     overshoot = _masked_mean(_categorical_kl(posterior_logits[:, 1:].detach(), torch.stack(open_logits, 1), model.config.unimix).clamp_min(free_nats), transition_valid)
     motion_mask = batch["motion_valid"].bool() & transition_valid
@@ -186,14 +220,26 @@ def world_model_loss(
     position = slice(3, 32) if model.config.obs_dim == 64 else slice(6, 35)
     velocity = slice(32, 61) if model.config.obs_dim == 64 else slice(35, 64)
     gravity = slice(61, 64) if model.config.obs_dim == 64 else slice(3, 6)
-    physical_sums = {
-        name + "_squared_error_sum": torch.where(transition_valid,
-            (prior_error[..., index] * tolerance).square().mean(-1), 0.).sum()
-        for name, index, tolerance in (
-            ("joint_position", position, .01), ("joint_velocity", velocity, 1.),
-            ("gyro", slice(0, 3), .1), ("gravity", gravity, .05))
-    }
+    physical_sums = {}
+    for name, index, tolerance in (
+        ("joint_position", position, .01), ("joint_velocity", velocity, 1.),
+        ("gyro", slice(0, 3), .1), ("gravity", gravity, .05),
+    ):
+        errors = torch.where(transition_valid, (prior_error.detach()[..., index] * tolerance).square().mean(-1), 0.)
+        physical_sums[name + "_squared_error_sum"] = errors.sum()
+        if action_objective is not None:
+            physical_sums["first10_" + name + "_squared_error_sum"] = errors[:, :10].sum()
     total = reconstruction_scale * reconstruction + kl_scale * kl + prior_reconstruction_scale * prior_reconstruction + overshoot_scale * overshoot + motion_scale * (motion_loss + window_scale * window_loss) + risk_scale * risk_loss
+    if action_objective is not None:
+        physical_sums.update(action_objective(open_observations))
+        total = total + action_consistency_scale * physical_sums["action_loss"]
+        first_rate = torch.where(motion_mask[:, :10], yaw_rate_error[:, :10].detach(), 0.)
+        physical_sums.update(
+            first10_proprio_count=transition_valid[:, :10].sum(), first10_motion_count=motion_mask[:, :10].sum(),
+            first10_motion_yaw_rate_error_sum=first_rate.sum(), first10_motion_yaw_rate_squared_error_sum=first_rate.square().sum(),
+            **_first10_endpoint(motion_prediction, motion_target, motion_mask, window_target,
+                                window_mask & (start == 0) & (end == 10)),
+        )
     return {
         "loss": total, "reconstruction_loss": reconstruction, "prior_reconstruction_loss": prior_reconstruction,
         "kl_loss": kl, "dynamics_kl": _masked_mean(dynamics_kl, observation_valid),
@@ -210,7 +256,8 @@ def world_model_loss(
     }
 
 
-def pretraining_loss(model: LatentWorldModel, batch: PretrainingBatch, **loss_config: float) -> dict[str, torch.Tensor]:
+def pretraining_loss(model: LatentWorldModel, batch: PretrainingBatch, *, policy_rollout: PlannerTrackerRollout | None = None,
+                     action_consistency_scale: float = 0., **loss_config: float) -> dict[str, torch.Tensor]:
     """Filter the past without gradients, then learn current/future observations."""
     observations = batch.sequence["observations"]
     with torch.no_grad():
@@ -222,8 +269,13 @@ def pretraining_loss(model: LatentWorldModel, batch: PretrainingBatch, **loss_co
             )
         else:
             state = model.initial(observations.shape[0], device=observations.device, dtype=observations.dtype)
+    action_objective = None
+    if policy_rollout is not None:
+        from .action_supervision import rolling_action_consistency_loss
+        action_objective = partial(rolling_action_consistency_loss, policy_rollout, batch)
     return world_model_loss(
         model, batch.sequence, initial_state=state.detach(), initial_previous_action=batch.previous_action,
         observation_mask=batch.observation_mask, transition_mask=batch.transition_mask,
+        action_objective=action_objective, action_consistency_scale=action_consistency_scale,
         **loss_config,
     )

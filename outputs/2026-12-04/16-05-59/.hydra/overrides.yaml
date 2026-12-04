@@ -1,0 +1,7 @@
+- policy_checkpoint=../TTT/model/mixup_0kg/student_iter_0031.pt
+- tracker_checkpoint_path=outputs/oat_mixup_0kg_payload3kg_5s_20261204_102939/frozen_tracker.pt
+- world_model_checkpoint=outputs/planner_wm_20261127_210733/best.pt
+- deployment_gait_frequency_hz=1.5
+- calibration_log=outputs/oat_mixup_0kg_payload3kg_5s_20261204_102939/sttt_3kg_gerono_1lap_1p5hz_20261204_124149.windows.jsonl
+- window_id=24
+- velocity_readout=true

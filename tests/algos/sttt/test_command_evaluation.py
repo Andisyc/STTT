@@ -11,8 +11,9 @@ from unilab.visualization.demo_commands import FigureEightCommandConfig, FigureE
 
 def test_first_gerono_command_is_not_exposed_until_real_controller_has_drained(tmp_path):
     commands = np.asarray([[.3, 0, 0], [0, -.2, 0], [0, 0, .4], [0, 0, -.4]])
-    eight = FigureEightCommandProgram.from_config(FigureEightCommandConfig(), ctrl_dt=.02)
-    phases = command_schedule(commands, 2, eight)
+    eight = FigureEightCommandProgram.from_config(FigureEightCommandConfig(
+        source='ttt_v14', width_m=4., height_m=2.), ctrl_dt=.02)
+    phases = command_schedule(commands, 2, eight, approach_s=30.)
     session, ctl, worker, _ = bind_command_session(tmp_path / 'evaluation', capacity=4)
     try:
         schedule = frozen_schedule(ctl, 'adapted', phases)
@@ -25,6 +26,10 @@ def test_first_gerono_command_is_not_exposed_until_real_controller_has_drained(t
                 session.step_once()
         assert ctl.backlog == len(commands) and not worker.processed
         worker.release.set()
+        approach = next(schedule)
+        assert approach.kind == 'straight_approach' and approach.steps == 1500
+        assert ctl.frozen and ctl.backlog == 0 and len(worker.processed) == len(commands)
+        np.testing.assert_array_equal(approach.target(1499, eight), [.33, 0., 0.])
         holdout = next(schedule)
         assert holdout.kind == 'gerono_first_pass' and holdout.steps == eight.total_control_steps
         assert ctl.frozen and ctl.backlog == 0 and len(worker.processed) == len(commands)

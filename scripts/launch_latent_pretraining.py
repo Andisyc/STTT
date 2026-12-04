@@ -18,6 +18,7 @@ import sys
 
 GIB = 1024**3
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_BASELINE_WM = ROOT / "outputs/planner_wm_20261127_210733/best.pt"
 
 
 @dataclass(frozen=True)
@@ -180,22 +181,39 @@ def choose_backend(cgroup: Cgroup, resources: Resources, environment: dict[str, 
 
 
 def training_command(data_dir: Path, checkpoint: Path, output: Path, uv: str,
-                     *, ppo_minibatches: int | None = None, stage: str = "all") -> list[str]:
+                     *, ppo_minibatches: int | None = None, stage: str = "all",
+                     baseline_wm: Path | None = None) -> list[str]:
     def relative(path: Path) -> str:
         return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
     if stage not in ("all", "base", "wm"):
         raise ValueError("stage must be all, base or wm")
     if ppo_minibatches is not None and (type(ppo_minibatches) is not int or ppo_minibatches < 1):
         raise ValueError("PPO minibatch count must be a positive integer")
+    if stage == "wm":
+        from unilab.algos.torch.sttt.world_model.nominal_data import inspect_nominal_capture
+    elif baseline_wm is not None:
+        raise ValueError("--baseline-wm applies only to --stage wm")
 
     captures = {}
+    exclusions = {}
     for default_split, manifests in (
             ("train", (data_dir / "capture").rglob("metadata.json")),
             ("validation", (data_dir / "validation").rglob("metadata.json"))):
         for manifest_path in manifests:
             directory = manifest_path.parent
-            sidecar = directory / "capture.json"
-            identity = json.loads(sidecar.read_text()) if sidecar.is_file() else {}
+            if stage == "wm":
+                identity, reason = inspect_nominal_capture(directory)
+                ids = identity.get("episode_ids")
+                if reason is None and (not isinstance(ids, list) or not ids
+                                       or any(not isinstance(i, str) or not i for i in ids)):
+                    reason = "missing or invalid capture.episode_ids"
+                if reason is not None:
+                    count, example = exclusions.get(reason, (0, directory))
+                    exclusions[reason] = count + 1, example
+                    continue
+            else:
+                sidecar = directory / "capture.json"
+                identity = json.loads(sidecar.read_text()) if sidecar.is_file() else {}
             split = identity.get("split", default_split)
             if split not in ("train", "validation"):
                 raise ValueError(f"unknown capture split: {directory}")
@@ -209,6 +227,11 @@ def training_command(data_dir: Path, checkpoint: Path, output: Path, uv: str,
                 captures[key] = count, relative(directory)
     train = sorted(value[1] for key, value in captures.items() if key[0] == "train")
     validation = sorted(value[1] for key, value in captures.items() if key[0] == "validation")
+    for reason, (count, example) in exclusions.items():
+        print(f"WM: excluded {count} capture(s): {reason} (e.g. {example})", file=sys.stderr)
+    if stage == "wm" and not (train and validation):
+        raise RuntimeError(f"WM requires proven nominal captures in both splits; "
+                           f"admitted train={len(train)}, validation={len(validation)} from {data_dir}")
     if not train or not validation:
         raise RuntimeError("指定目录中缺少已采集的训练集或验证集；不会重新采集初始数据。")
     if not checkpoint.is_file():
@@ -216,8 +239,13 @@ def training_command(data_dir: Path, checkpoint: Path, output: Path, uv: str,
     if stage == "wm":
         if ppo_minibatches is not None:
             raise ValueError("WM-only pretraining has no PPO minibatches")
+        baseline = baseline_wm or DEFAULT_BASELINE_WM
+        if not baseline.is_file():
+            raise RuntimeError(f"WM comparison checkpoint not found: {baseline}; specify --baseline-wm")
         return [uv, "run", "--no-sync", "scripts/train_latent_world_model.py",
                 "--config-name=planner_wm_pretraining", f"output_dir={json.dumps(str(output))}",
+                f"policy_checkpoint={json.dumps(relative(checkpoint))}",
+                f"response_selection.baseline_checkpoint={json.dumps(relative(baseline))}",
                 "data.train_dirs=" + json.dumps(train, separators=(",", ":")),
                 "data.validation_dirs=" + json.dumps(validation, separators=(",", ":"))]
     # All model/environment/schedule settings remain owned by latent_pretraining.yaml.
@@ -307,6 +335,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="复用已采轨迹，按服务器资源预算后台启动既有训练流程。")
     parser.add_argument("--data-dir", type=Path, required=True, help="包含 capture/nominal 和 validation 的旧运行目录")
     parser.add_argument("--policy-checkpoint", type=Path, default=Path("model/mixup_0kg/student_iter_0031.pt"))
+    parser.add_argument("--baseline-wm", type=Path, help=f"WM 配对比较基线；默认 {DEFAULT_BASELINE_WM.relative_to(ROOT)}")
     parser.add_argument("--output-dir", type=Path, help="新运行目录；默认自动生成时间戳")
     parser.add_argument("--stage", choices=("all", "base", "wm"), default="wm",
                         help="wm 仅预训练世界模型；base/all 保留原有 A／FiLM 训练入口")
@@ -318,7 +347,8 @@ def main(argv: list[str] | None = None) -> None:
     if uv is None or ionice is None:
         raise RuntimeError("需要已安装的 uv 和 ionice；本脚本不安装工具。")
     command = training_command(options.data_dir.resolve(), options.policy_checkpoint.resolve(), output, uv,
-                               ppo_minibatches=options.ppo_minibatches, stage=options.stage)
+                               ppo_minibatches=options.ppo_minibatches, stage=options.stage,
+                               baseline_wm=options.baseline_wm.resolve() if options.baseline_wm else None)
     cgroup, resources = inspect_resources()
     environment = dict(os.environ)
     environment.update(OMP_NUM_THREADS=str(resources.threads), MKL_NUM_THREADS=str(resources.threads),

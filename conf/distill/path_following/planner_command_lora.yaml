@@ -3,6 +3,7 @@ mode: planner_command_lora
 checkpoint_path: null  # Pretrained WM for training.play_checkpoint_path.
 tracker_checkpoint_path: null  # Frozen calibrated IDM for that same source policy.
 learning_config_path: conf/sttt/planner_command_online.yaml
+deployment_gait_frequency_hz: null  # Fresh: source clock. Resume: saved calibration clock.
 learning: {}
 resume_checkpoint_path: null
 save_checkpoint_path: null
