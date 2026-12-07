@@ -55,7 +55,7 @@ class FigureEightCommandProgram:
                 f"requires at least {required_steps} for prediction_horizon="
                 f"{prediction_horizon}, window_size={window_size}, update_interval={update_interval}"
             )
-        if config.source in _GERONO_TABLES:
+        if config.source in _GERONO_TABLES or config.source == "gerono_reference":
             return cls._from_saved_table(config, ctrl_dt=ctrl_dt)
         if config.source != "analytic":
             raise ValueError(f"Unknown figure-eight source: {config.source!r}")
@@ -110,17 +110,32 @@ class FigureEightCommandProgram:
 
     @classmethod
     def _from_saved_table(cls, config: FigureEightCommandConfig, *, ctrl_dt: float) -> FigureEightCommandProgram:
-        """Replay checkpoint-specific commands with their independent reference path."""
+        """Replay the saved route with legacy controls or its exact discrete body velocities."""
         from unilab.assets import ASSETS_ROOT_PATH
 
         if (config.width_m, config.height_m, config.speed_m_s, config.segment_duration_s) != (4., 2., .3, .8):
             raise ValueError(f"{config.source} has fixed geometry and timing; use source=analytic for a custom route")
         program = cls()
-        with np.load(ASSETS_ROOT_PATH / "demo_commands" / _GERONO_TABLES[config.source], allow_pickle=False) as data:
-            program.commands = data["commands"]
+        geometry_only = config.source == "gerono_reference"
+        source = "mixup_0kg_long" if geometry_only else config.source
+        with np.load(ASSETS_ROOT_PATH / "demo_commands" / _GERONO_TABLES[source], allow_pickle=False) as data:
             program.reference_points = data["reference_points"]
             program.ctrl_dt = float(data["ctrl_dt"])
             program.segment_steps = int(data["segment_steps"])
+            if geometry_only:
+                # Invert the same start-of-tick heading integration used by STTT.
+                heading = np.unwrap(data["reference_headings"])
+                turn = np.diff(heading)
+                n = program.segment_steps
+                mean_heading = heading[:-1] + (n - 1) * turn / (2 * n)
+                gain = n * program.ctrl_dt * np.sinc(turn / (2 * np.pi)) / np.sinc(turn / (2 * np.pi * n))
+                dx, dy = np.diff(program.reference_points, axis=0).T
+                c, s = np.cos(mean_heading), np.sin(mean_heading)
+                program.commands = np.column_stack(((c * dx + s * dy) / gain,
+                                                    (c * dy - s * dx) / gain,
+                                                    turn / (n * program.ctrl_dt)))
+            else:
+                program.commands = data["commands"]
         if not np.isclose(ctrl_dt, program.ctrl_dt, rtol=0, atol=1e-9):
             raise ValueError(f"{config.source} requires ctrl_dt={program.ctrl_dt}, got {ctrl_dt}")
         program.total_control_steps = len(program.commands) * program.segment_steps

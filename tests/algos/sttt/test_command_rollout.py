@@ -1,12 +1,15 @@
 """Closed-loop command replay and the Planner's sampled-WM surrogate derivative; no simulation."""
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from test_planner_critic_updates import numerical_rollout
 from unilab.algos.torch.distill.fada.runtime_policy import invoke_fada_idm, invoke_fada_planner
+from unilab.algos.torch.sttt.path_following.collection import CommandStart
+from unilab.algos.torch.sttt.path_following.latent_rollout import _frozen_model
 from unilab.algos.torch.sttt.path_following.planner_lora import adapter_parameters, inject_planner_lora
 
 
@@ -125,4 +128,80 @@ def test_linearization_is_three_motion_rows_in_caller_parameter_order(window):
         if "_A." in name:
             assert not g.any()  # B is zero at version 0.
     assert all(p.grad is None for p in (*rollout.model.parameters(), *rollout.policy.parameters()))
+    assert torch.equal(before, torch.random.get_rng_state())
+
+
+@pytest.mark.parametrize('physical_split', [False, True])
+def test_anchored_segments_use_measured_posteriors_and_keep_cross_segment_credit(window, monkeypatch, physical_split):
+    r, (obs, source, valid, commands), ego = window
+    start_ego = {k: v for k, v in ego.items() if k.startswith("ego_")}
+    start = CommandStart(obs, source, valid, commands[:, 0], **start_ego)
+    real = obs[0, -1:] + torch.arange(4)[:, None] * .13
+    if "source_phases" in ego:
+        real[:3, 64:] = ego["source_phases"][0]
+    previous = torch.linspace(-.7, .3, 3 * 29).view(3, 29)
+    # Distinguish recomputed Tracker proposals, recorded SOURCE history, and
+    # the physical actions actually received by the posterior.
+    env = r.source_to_env(previous) + .8
+    sequence = dict(commands=commands[0], observations=real, source_actions=previous, actions=env,
+        ego_motion=torch.arange(12).view(4, 3) * .031, ego_age_s=torch.full((4, 1), .04),
+        ego_valid=torch.tensor([[False], [True], [True], [False]]))
+    evidence = SimpleNamespace(start=start, sequence=sequence, segments=((0, 1), (1, 3)))
+    windows = [evidence]
+    if physical_split:
+        def part(a, b):
+            seq = {k: v[a:b + (len(v) == 4)] for k, v in sequence.items()}
+            return SimpleNamespace(start=start, sequence=seq, segments=((0, b - a),))
+        windows = [part(0, 1), part(1, 3)]
+    private = _generator()
+    before = torch.random.get_rng_state()
+    histories, states, increments = [], [], []
+    with torch.no_grad():
+        z = r.encode_command_start(obs, source, valid, commands[:, 0], **start_ego, generator=private).latent
+        for t, command in enumerate(commands.unbind(1)):
+            histories.append((obs, source, valid))
+            states.append(z)
+            _, action = r.policy_step(obs, source, valid, command)
+            increments.append(r.model.motion(z, action)[0])
+            if t == 2:
+                break
+            j = slice(t + 1, t + 2)
+            z, _, _ = r.model.posterior(z, env[t:t + 1], real[j],
+                **{name: sequence[name][j] for name in start_ego}, generator=private)
+            obs = torch.cat((obs[:, 1:], real[None, j]), 1)
+            source = torch.cat((source[:, 1:], previous[None, t:t + 1]), 1)
+            valid = torch.cat((valid[:, 1:], valid[:, -1:]), 1)
+    # Segment two is expressed in its own initial heading, independent of
+    # segment one's turn. Its *sensitivity* still depends on the first tick.
+    a, b, c = increments
+    expected = torch.cat((a, torch.stack((b[0] + b[2].cos()*c[0] - b[2].sin()*c[1],
+        b[1] + b[2].sin()*c[0] + b[2].cos()*c[1], b[2] + c[2]))))
+    deployed, motion = r.policy_step, r.model.motion
+    tick = 0
+    def first_tick_parameters(o, s, mask, cmd):
+        for value, captured in zip((o, s, mask), histories[tick]):
+            torch.testing.assert_close(value, captured)
+        if tick == 0:
+            return deployed(o, s, mask, cmd)
+        assert o.requires_grad and s.requires_grad
+        # Any later segment sensitivity must now have travelled through time,
+        # not been supplied by re-querying the same Planner parameters locally.
+        with _frozen_model(r.policy):
+            return deployed(o, s, mask, cmd)
+    def measured_motion(z, env_action):
+        nonlocal tick
+        torch.testing.assert_close(z.state, states[tick].state)
+        torch.testing.assert_close(z.belief, states[tick].belief)
+        if tick:
+            assert z.state.requires_grad and z.belief.requires_grad
+        tick += 1
+        return motion(z, env_action)
+    monkeypatch.setattr(r, "policy_step", first_tick_parameters)
+    monkeypatch.setattr(r.model, "motion", measured_motion)
+    params = list(adapter_parameters(r.policy).values())
+    predicted, jacobian = r.linearize_anchored_windows(windows, parameters=params, generator=_generator())
+    torch.testing.assert_close(predicted, expected)
+    assert jacobian.shape == (6, sum(p.numel() for p in params))
+    assert jacobian[3:].abs().amax() > 0
+    assert all(p.grad is None for p in (*r.model.parameters(), *r.policy.parameters()))
     assert torch.equal(before, torch.random.get_rng_state())

@@ -652,7 +652,8 @@ def create_fada_playback_session(
             from unilab.algos.torch.sttt.path_following.command_runtime import CommandTrackingController
 
             path_updater = command_setup.bind(official_playback, env)
-            if command_program is not None and path_updater.published_version < 1:
+            if (command_program is not None and not path_node.get("frozen_oat_baseline", False)
+                    and path_updater.published_version < 1):
                 raise ValueError("held-out playback requires at least one completed calibration update")
             path_config = command_setup.runtime
             pose_factory = resolved_deps.get("create_pose_runtime")

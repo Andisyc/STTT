@@ -262,6 +262,7 @@ class CommandStart:
     ego_motion: torch.Tensor
     ego_valid: torch.Tensor
     ego_age_s: torch.Tensor
+    velocity: torch.Tensor | None = None  # m/s, m/s, rad/s in the latest measured horizontal heading.
 
 
 @dataclass(frozen=True)
@@ -276,6 +277,10 @@ class CommandWindow:
     theta_exec: torch.Tensor
     start_pose: TimedPelvisPose
     end_pose: TimedPelvisPose
+    segments: tuple[tuple[int, int], ...]  # Half-open control indices, in execution order.
+    segment_measured: np.ndarray
+    segment_targets: np.ndarray
+    references: torch.Tensor  # [H, future horizon, observation width], actual Planner outputs.
 
 
 def integrate_command_window(commands: np.ndarray, timestamps_ns: np.ndarray) -> np.ndarray:
@@ -302,22 +307,49 @@ class _CommandEvidence:
     theta_exec: torch.Tensor
     controls: list[ControlInterval] = field(default_factory=list)
     records: dict[int, dict] = field(default_factory=dict)
-    aligned_count: int = 0
-    start_pose: TimedPelvisPose | None = None
-    end_pose: TimedPelvisPose | None = None
+    poses: dict[int, TimedPelvisPose] = field(default_factory=dict)  # Physical timestamp -> measured pose.
+
+
+def _command_segments(commands: np.ndarray) -> tuple[tuple[int, int], ...]:
+    """Split at the first opposite nonzero command on any physical axis; ignore phase."""
+    split = None
+    for axis in commands[:, :3].T:
+        moving = np.flatnonzero(axis)
+        signs = np.signbit(axis[moving])
+        for index in moving[1:][signs[1:] != signs[:-1]]:
+            if split is not None and split != index:
+                return ()
+            split = int(index)
+    return ((0, len(commands)),) if split is None else ((0, split), (split, len(commands)))
 
 
 def build_command_window(owner: _CommandEvidence, *, allow_legacy_phase_refresh: bool) -> CommandWindow:
     # Offline sequence collection also imports the path_following package entry point.
-    from unilab.algos.torch.sttt.world_model.sequence_collection import aligned_window_sequence
+    from unilab.algos.torch.sttt.world_model.sequence_collection import _path_delta, aligned_window_sequence
 
-    assert owner.start_pose is not None and owner.end_pose is not None
-    sequence = aligned_window_sequence(owner.controls, owner.records, owner.start_pose, owner.end_pose,
+    start, end = owner.poses[owner.controls[0].start_ns], owner.poses[owner.controls[-1].end_ns]
+    sequence = aligned_window_sequence(owner.controls, owner.records, start, end,
         observation_dim=owner.start.observation_history.shape[-1], command_dim=owner.start.command.shape[-1],
         allow_legacy_phase_refresh=allow_legacy_phase_refresh)
-    return CommandWindow(owner.start_pose.sequence_id, owner.window_id, owner.start, sequence,
-        integrate_command_window(sequence["commands"], sequence["timestamps_ns"]),
-        sequence["window_delta"][0], owner.actor_version, owner.theta_exec, owner.start_pose, owner.end_pose)
+    commands, times = sequence["commands"], sequence["timestamps_ns"]
+    target, measured = integrate_command_window(commands, times), sequence["window_delta"][0]
+
+    segments = _command_segments(commands)
+    if len(segments) == 2 and times[segments[1][0]] not in owner.poses:
+        segments = ()  # Never estimate a missing reversal pose from the full-window delta.
+    if len(segments) == 1:
+        segment_measured, segment_targets = measured[None], target[None]
+    else:
+        segment_measured = np.empty((len(segments), 3), dtype=np.float32)
+        segment_targets = np.empty_like(segment_measured)
+        for i, (a, b) in enumerate(segments):
+            segment_measured[i] = _path_delta(owner.poses[times[a]], owner.poses[times[b]])
+            segment_targets[i] = integrate_command_window(commands[a:b], times[a:b+1])
+    with torch.inference_mode(False):
+        references = torch.stack([owner.records[c.transition_id]["reference"] for c in owner.controls])
+    return CommandWindow(start.sequence_id, owner.window_id, owner.start, sequence, target, measured,
+                         owner.actor_version, owner.theta_exec, start, end,
+                         segments, segment_measured, segment_targets, references)
 
 
 class CommandWindowCollector:
@@ -368,6 +400,8 @@ class CommandWindowCollector:
             self._remove(owner, reason)
 
     def _align(self, aligned: AlignedPoseInterval, epoch: int) -> None:
+        from unilab.algos.torch.sttt.world_model.sequence_collection import _path_delta
+
         ctrl = aligned.control
         i = ctrl.transition_id
         if not self._last_aligned < i < self._next_transition or ctrl.sequence_id != self._sequence_id:
@@ -382,17 +416,18 @@ class CommandWindowCollector:
                 or not np.array_equal(ctrl.action, committed.action)
                 or not np.array_equal(ctrl.command, committed.command)):
             raise ValueError("pose label does not match its executed control")
-        if (not start.valid or not end.valid or start.timestamp_ns != ctrl.start_ns
-                or end.timestamp_ns != ctrl.end_ns or pose_identity(start) != pose_identity(end)
-                or start.tracking_epoch != epoch or start.sequence_id != ctrl.sequence_id
-                or not start.frame_id or owner.start_pose is not None and start.frame_id != owner.start_pose.frame_id):
-            self._remove(owner, "invalid_pose_interval")
-            return
-        owner.aligned_count += 1
-        if i == owner.controls[0].transition_id:
-            owner.start_pose = _owned_pose(start)
-        if i == owner.controls[0].transition_id + self.window_steps - 1:
-            owner.end_pose = _owned_pose(end)
+        for pose, timestamp in ((start, ctrl.start_ns), (end, ctrl.end_ns)):
+            if not pose.valid:
+                continue
+            if (pose.timestamp_ns != timestamp or pose.tracking_epoch != epoch
+                    or pose.sequence_id != ctrl.sequence_id or not pose.frame_id or
+                    (owner.poses and pose.frame_id != next(iter(owner.poses.values())).frame_id)):
+                self._remove(owner, "invalid_pose_interval")
+                return
+            if timestamp not in owner.poses:
+                owner.poses[timestamp] = _owned_pose(pose)
+        if start.valid and end.valid:
+            owner.records[i]["path_delta"] = _path_delta(start, end)
 
     def commit(self, control: ControlInterval, record: dict, update: PoseRuntimeUpdate, *,
                actor_version: int) -> tuple[CommandWindow, ...]:
@@ -425,11 +460,12 @@ class CommandWindowCollector:
             last = owner.controls[-1]
             if control.end_ns - last.end_ns > self.max_age_ns:
                 self._remove(owner, "alignment_timeout")
-            elif owner.aligned_count == self.window_steps:
-                ready.append(build_command_window(owner, allow_legacy_phase_refresh=self._allow_phase_refresh))
-                self._remove(owner)
             elif self._last_aligned >= last.transition_id:
-                self._remove(owner, "missing_pose_interval")
+                if owner.controls[0].start_ns in owner.poses and last.end_ns in owner.poses:
+                    ready.append(build_command_window(owner, allow_legacy_phase_refresh=self._allow_phase_refresh))
+                    self._remove(owner)
+                else:
+                    self._remove(owner, "missing_pose_interval")
             elif len(self._owners) > self.capacity:
                 self._remove(owner, "alignment_capacity")
             else:

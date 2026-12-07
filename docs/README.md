@@ -13,6 +13,7 @@ It does not define research semantics and does not authorize training or deploym
 | How is the implementation organized? | [`engineering/`](engineering/) |
 | What is the current research method or training Contract? | [`note/`](../note/) |
 | What happened in one dated implementation or audit unit? | `note/fada/plans`, `note/fada/evidence`, and `note/fada/reviews` |
+| Where can the discussion Agent find the latest STTT comparison and reply? | [STTT 讨论留言板](sttt-discussion-board.md) |
 
 ## Stable engineering documents
 

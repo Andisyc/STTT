@@ -20,6 +20,15 @@ calibration_commands:
   - [0.0, 0.0, -0.4]
 figure_eight: {source: ttt_v14, width_m: 4.0, height_m: 2.0, speed_m_s: 0.3, segment_duration_s: 0.8}
 approach_s: 30.0  # Frozen, straight at 0.33 m/s before starting segment zero (TTT Table 2).
+# Optional retention protocol instead of the mixed calibration above. Freeze and drain
+# before the first straight return; keep all updates off through the subsequent Gerono lap.
+straight_left_retest:
+  enabled: false
+  straight_command: [0.3, 0.0, 0.0]
+  left_command: [0.3, 0.0, 0.4]
+  straight_windows: 100
+  left_windows: 100
+  return_windows: 100
 velocity_pi:
   kp: [0.3, 0.3, 0.3]
   ki: [0.1, 0.1, 0.1]

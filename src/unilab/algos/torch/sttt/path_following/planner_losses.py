@@ -1,12 +1,14 @@
 """Physical identification and local trajectory losses for dual online LoRA."""
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 
 import torch
 
 from unilab.algos.torch.sttt.geometry import wrap_to_pi
-from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout, _frozen_model
+from unilab.algos.torch.sttt.path_following.latent_rollout import CommandRolloutStart, PlannerTrackerRollout, _frozen_model
+from unilab.algos.torch.sttt.world_model.action_supervision import _rolling_history_action_loss
 from unilab.algos.torch.sttt.world_model.model import LatentWorldModel
 from unilab.algos.torch.sttt.world_model.motion import motion_prefix, window_motion
 from unilab.algos.torch.sttt.world_model.types import LatentState, RolloutStart
@@ -55,7 +57,10 @@ def planner_parameter_change(parameters: Sequence[torch.Tensor],
 
 def identification_loss(model: LatentWorldModel, initial: LatentState,
                         batch: Mapping[str, torch.Tensor], *, xy_tolerance_m: float,
-                        yaw_tolerance_rad: float, generator: torch.Generator | None = None) -> dict[str, torch.Tensor]:
+                        yaw_tolerance_rad: float, generator: torch.Generator | None = None,
+                        supervise_step_motion: bool = False,
+                        motion_velocity_tolerance: float = .05,
+                        motion_yaw_rate_tolerance: float = .1) -> dict[str, torch.Tensor]:
     """Replay actual ENV actions; never train WM against Planner goals or predictions."""
     latent = initial.detach()
     motions, bodies = [], []
@@ -79,10 +84,33 @@ def identification_loss(model: LatentWorldModel, initial: LatentState,
     scale = motion.new_tensor((xy_tolerance_m, xy_tolerance_m, yaw_tolerance_rad))
     error = ((displacement - target) / scale).square().mean(-1)
     motion_loss = torch.where(mask, error, 0.).sum() / mask.sum().clamp_min(1)
-    return {"loss": body_loss + motion_loss, "body_loss": body_loss, "motion_loss": motion_loss,
-            "body_prediction": prediction, "body_target": batch["observations"][:, 1:].detach(),
-            "body_valid": valid, "motion_prediction": displacement, "motion_target": target,
-            "motion_valid": mask}
+    result = {"loss": body_loss + motion_loss, "body_loss": body_loss, "motion_loss": motion_loss,
+              "body_prediction": prediction, "body_target": batch["observations"][:, 1:].detach(),
+              "body_valid": valid, "motion_prediction": displacement, "motion_target": target,
+              "motion_valid": mask}
+    if supervise_step_motion:
+        if not all(math.isfinite(x) and x > 0 for x in (motion_velocity_tolerance, motion_yaw_rate_tolerance)):
+            raise ValueError("step motion supervision requires positive finite velocity tolerances")
+        step_valid = batch["motion_valid"].bool() & ((~valid).long().cumsum(1) == 0)
+        step_scale = motion.new_tensor((motion_velocity_tolerance, motion_velocity_tolerance,
+                                        motion_yaw_rate_tolerance)) * model.config.ctrl_dt
+        difference = torch.where(step_valid.unsqueeze(-1), motion - batch["path_delta"].detach(), 0.)
+        count = step_valid.sum()
+        step_loss = (difference / step_scale).square().mean(-1).sum() / count.clamp_min(1)
+        result.update(loss=result["loss"] + step_loss, step_motion_loss=step_loss, step_motion_count=count)
+    return result
+
+
+def rolling_command_action_loss(rollout: PlannerTrackerRollout, start: CommandRolloutStart,
+                               batch: Mapping[str, torch.Tensor],
+                               losses: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Both branches use the installed execution Planner and Tracker, never logged ENV actions as targets."""
+    reached = (losses["body_valid"][:, :-1] & ~batch["terminal"][:, :-1].bool()
+               & ~batch["is_first"][:, 1:-1].bool())
+    return _rolling_history_action_loss(
+        rollout, losses["body_prediction"], batch,
+        start_history=lambda: (start.observation_history, start.action_history, start.history_valid_mask),
+        frame_valid=reached, decision_mask=(~reached).long().cumsum(1) == 0)
 
 
 def action_consistency_loss(rollout: PlannerTrackerRollout, start: RolloutStart,

@@ -44,6 +44,52 @@ def direction_score(before, after, target, predicted, weights):
             'direction_error_m_m_rad': motion_difference(predicted, changed).tolist()}
 
 
+def _matched_motion(before, after, target, forecast, weights):
+    """All three estimates use the same physical change; only the first two are Jd."""
+    old_residual, new_residual = motion_difference(before, target), motion_difference(after, target)
+    before_loss = .5 * np.dot(weights, old_residual**2)
+    after_loss = .5 * np.dot(weights, new_residual**2)
+    measured = motion_difference(after, before)
+    def agreement(predicted):
+        error = motion_difference(predicted, measured)
+        denominator = np.sqrt(np.dot(weights, measured**2) * np.dot(weights, predicted**2))
+        return {'direction_error_m_m_rad': error.tolist(), 'direction_loss': float(.5 * np.dot(weights, error**2)),
+                'direction_cosine_weighted': (float(np.clip(np.dot(weights * measured, predicted) / denominator,
+                                                            -1., 1.)) if denominator > 0 else None)}
+
+    linear = {}
+    for method in ('anchored', 'free'):
+        jd = np.asarray(forecast[f'{method}_Jd'])
+        remaining = motion_difference(before + jd, target)
+        linear[method] = {'Jd': jd.tolist(), 'linearized_loss_after': float(.5 * np.dot(weights, remaining**2)),
+                          **agreement(jd)}
+    old, new = forecast['free_wm_before'], forecast['free_wm_after']
+    nonlinear = motion_difference(new, old)
+    return {'real_before': before.tolist(), 'real_after': after.tolist(), 'target': target.tolist(),
+            'real_residual_before_m_m_rad': old_residual.tolist(), 'real_residual_after_m_m_rad': new_residual.tolist(),
+            'absolute_error_reduction_m_m_rad': (np.abs(old_residual) - np.abs(new_residual)).tolist(),
+            'real_direction': measured.tolist(), 'real_loss_before': float(before_loss),
+            'real_loss_after': float(after_loss), 'actual_residual_loss_improvement': float(before_loss - after_loss),
+            'linear': linear, 'free_nonlinear': {'before': old, 'after': new, 'change': nonlinear.tolist(),
+                                                **agreement(nonlinear)}}
+
+
+def matched_step_report(updater, window, theta_before, theta_after, seed, before, after, segment_motion):
+    if torch.equal(theta_before, theta_after):
+        raise ValueError('matched diagnostics require a nonzero applied Planner step')
+    if not window.segments:
+        return {'available': False, 'reason': 'no_valid_tracking_segments'}
+    forecast = updater.probe_matched_step(window, theta_before, theta_after, seed=seed)
+    weights = np.asarray(updater.config.axis_weights)
+    old, new = segment_motion
+    segments = [{'ticks': [a, b], **_matched_motion(x, y, target, prediction, weights)}
+                for (a, b), x, y, target, prediction in zip(window.segments, old, new, window.segment_targets,
+                                                           forecast['segments'], strict=True)]
+    return {'available': True, **_matched_motion(before, after, window.command_delta, forecast, weights),
+            'segments': segments, 'segment_loss_improvement': sum(s['actual_residual_loss_improvement']
+                                                                  for s in segments)}
+
+
 def _playback_copy(playback):
     # Own all episode-local histories, masks, pending actions/reset state. The policy itself
     # is shared deliberately: only its manifested Planner parameters are swapped per fork.
@@ -132,7 +178,8 @@ def _replay_env_actions(session, origin, commands, actions, mass):
 
 
 def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=None, policy_frames=None,
-                   sample_comparison=None, action_replay=None, velocity_swap=None, forecast_seed=None):
+                   sample_comparison=None, action_replay=None, velocity_swap=None, forecast_seed=None,
+                   segment_motion=None):
     """Replay a measured window with two policies. With after=None, use its own committed update."""
     from .command_evaluation import _load_check
     ctl = session.controller
@@ -141,8 +188,10 @@ def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=N
     if (ctl.frozen != (after is not None) or ctl.backlog or not ctl.collector.at_boundary
             or not torch.equal(before, reference)):
         raise RuntimeError('paired fork requires the executing actor at an idle window boundary')
+    if after is not None and torch.equal(before, after):
+        raise ValueError('physical fork requires different old and new Planner weights')
     if sample_comparison is not None:
-        if after is not None or not torch.equal(before, updater.solver.theta):
+        if updater.config.algorithm != 'recursive_v5' or after is not None or not torch.equal(before, updater.solver.theta):
             raise RuntimeError('sample comparison requires a synchronous pre-update solver')
         prior_cov = updater.solver.P.clone()
     origin = _capture(session)
@@ -169,8 +218,9 @@ def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=N
     if after is None:
         ctl.flush_learning()
         published, reference = updater.actor_snapshot()
-        if published != version + 1 or window.actor_version != version:
-            raise RuntimeError('selected window did not publish one adjacent Planner update')
+        if published != version + 1 or window.actor_version != version or torch.equal(before, reference):
+            status = ctl.last_update.diagnostics.get('status', 'no nonzero step')
+            raise RuntimeError(f'selected window did not commit a nonzero adjacent Planner step: {status}')
         after = reference
     candidates = [before, after]
     if sample_comparison is not None:
@@ -180,6 +230,7 @@ def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=N
         candidates.append(candidate)
         sample_comparison.update(step_norm=norm, sigma_sq=variance, predicted_Jd=predicted)
     measured = []
+    split_ticks = {b for _, b in window.segments[:-1]} if segment_motion is not None else set()
     try:
         for branch, theta in enumerate(candidates):
             _restore(session, origin)
@@ -188,11 +239,14 @@ def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=N
                                            None if policy_frames is None or branch > 1 else policy_frames[branch])
             session.bind_controller(controller)
             start = _truth(session.env)
+            boundaries = {0: start} if segment_motion is not None and branch < 2 else None
             with _same_rng(histories.policy, rng, mps):
                 for i, row in enumerate(commands):
                     session.set_external_command(row[None, :3])
                     session.step_once()
                     _load_check(session, cfg.payload_kg)
+                    if boundaries is not None and i + 1 in split_ticks:
+                        boundaries[i + 1] = _truth(session.env)
                     if branch == 0:
                         source = controller.playback.last_source_action.detach().cpu().numpy()[0]
                         actual = np.asarray(session.info['current_actions'])[0]
@@ -201,7 +255,11 @@ def _physical_pair(session, commands, before, after, cfg, *, after_env_actions=N
                             raise RuntimeError('restored nominal branch does not reproduce recorded SOURCE/ENV actions')
                     elif branch == 1 and after_env_actions is not None:
                         after_env_actions[i] = session.info['current_actions'][0]
-            measured.append(_path_delta(start, _truth(session.env)))
+            end = _truth(session.env)
+            measured.append(_path_delta(start, end))
+            if boundaries is not None:
+                boundaries[len(commands)] = end
+                segment_motion.append([_path_delta(boundaries[a], boundaries[b]) for a, b in window.segments])
         if action_replay is not None:
             seed = ctl.last_update.diagnostics['seed'] if forecast_seed is None else forecast_seed
             simulated, forecast = [], []
@@ -296,32 +354,44 @@ def evaluate_heldout(session, cfg, snapshots, seed):
     direction = after - before
     if not bool(direction.any()):
         raise ValueError('paired branches require an actual nonzero parameter update')
-    commands = np.asarray(cfg.calibration_commands, dtype=float)
+    commands = snapshots['calibration_commands']
+    ends = np.cumsum(snapshots['calibration_ticks'])
     weights = np.asarray(updater.config.axis_weights)
     h = updater.window_steps
     off = snapshots['first_update_offset']
     def table(start, count):
-        return commands[np.arange(start, start + count) // (h * cfg.windows_per_command)]
+        return commands[np.searchsorted(ends, np.arange(start, start + count), side='right')]
     # Revisit the precise committed update window (not a different target velocity).
     for row in table(0, off):
         session.set_external_command(row[None, :])
         session.step_once()
         _load_check(session, cfg.payload_kg)
-    real, initial, changed = _physical_pair(session, table(off, h), before, after, cfg)
+    segments = []
+    real, initial, changed = _physical_pair(session, table(off, h), before, after, cfg, segment_motion=segments)
     if window_digest(real) != snapshots['first_update_digest']:
         raise RuntimeError('reconstructed update origin differs from the actual calibration window')
-    calibration = direction_score(initial, changed, real.command_delta, snapshots['first_update_Jd'], weights)
+    fitted = snapshots['first_window']
+    if fitted.segments and fitted.segments != real.segments:
+        raise RuntimeError('physical replay and original fit disagree on segment boundaries')
+    version, wm_state = snapshots['first_wm']
+    load_adapter_state(updater.model, wm_state)
+    calibration = {'wm_version': version, 'seed': snapshots['first_update_seed'],
+                   'window_sha256': snapshots['first_update_digest'],
+                   **matched_step_report(updater, fitted, before, after, snapshots['first_update_seed'],
+                                         initial, changed, segments)}
     cases = []
     for i, row in enumerate(commands):
         session.reset()
         # Approach each old command from a different, mixed-velocity warmup (not one
         # of its training segments). Enforce disjointness from *all* actual fit windows below.
-        warmup = (commands[0] + commands[(i + 1) % len(commands)]) * .5
+        warmup = (row + commands[(i + 1) % len(commands)]) * .5
         for _ in range(h):
             session.set_external_command(warmup[None, :])
             session.step_once()
             _load_check(session, cfg.payload_kg)
-        heldout, initial, changed = _physical_pair(session, np.broadcast_to(row, (h, 3)), before, after, cfg)
+        segments = []
+        heldout, initial, changed = _physical_pair(session, np.broadcast_to(row, (h, 3)), before, after, cfg,
+                                                  segment_motion=segments)
         digest = window_digest(heldout)
         if digest in snapshots['trained'] or any(case['window_sha256'] == digest for case in cases):
             raise ValueError('held-out probe overlaps a fit window or duplicates an earlier probe')
@@ -329,24 +399,23 @@ def evaluate_heldout(session, cfg, snapshots, seed):
         phases = {'before_calibration': (0, snapshots['before_calibration'])}
         if i in snapshots['after_command']:
             phases['after_own_command'] = snapshots['after_command'][i]
-        phases['after_sequence'] = (snapshots['final_version'], snapshots['after_sequence'])
+        phases['after_sequence'] = (snapshots['final_wm_version'], snapshots['after_sequence'])
         for phase, (version, wm_state) in phases.items():
             load_adapter_state(updater.model, wm_state)
-            pred, jd = updater.predict_heldout(heldout, before, direction=direction, seed=seed + i)
-            pred, jd = pred.detach().cpu().numpy(), jd.detach().cpu().numpy()
-            prediction_error = motion_difference(pred, initial)
-            scores[phase] = {'wm_version': version, 'prediction_m_m_rad': pred.tolist(),
-                             'prediction_error_m_m_rad': prediction_error.tolist(),
-                             'prediction_loss': float(.5 * np.dot(weights, prediction_error**2)),
-                             **direction_score(initial, changed, heldout.command_delta, jd, weights)}
+            matched = matched_step_report(updater, heldout, before, after, seed + i, initial, changed, segments)
+            if not matched['available']:
+                raise ValueError('steady simulation holdout did not produce a valid measured segment')
+            prediction_error = motion_difference(matched['free_nonlinear']['before'], initial)
+            scores[phase] = {'wm_version': version, 'prediction_error_m_m_rad': prediction_error.tolist(),
+                             'prediction_loss': float(.5 * np.dot(weights, prediction_error**2)), **matched}
         later = scores['after_sequence']
         earlier = scores.get('after_own_command', later)
-        def direction_loss(result):
-            return float(.5 * np.dot(weights, np.square(result['direction_error_m_m_rad'])))
         cases.append({'command_index': i, 'window_sha256': digest, 'seed': seed + i, 'stages': scores,
                       'subsequent_commands': len(commands) - 1 - i,
                       'later_minus_early_prediction_loss': later['prediction_loss'] - earlier['prediction_loss'],
-                      'later_minus_early_direction_loss': direction_loss(later) - direction_loss(earlier)})
+                      'later_minus_early_direction_loss': {k: later['linear'][k]['direction_loss']
+                                                           - earlier['linear'][k]['direction_loss']
+                                                           for k in ('anchored', 'free')}})
     return {'complete': True, 'pose_source': 'simulation', 'versions_before_after': snapshots['pair_versions'],
             'applied_step_l2': float(direction.norm()), 'fitted_window': calibration, 'heldout_windows': cases,
             'loss_weights': weights.tolist(), 'trained_windows_unique': len(snapshots['trained'])}

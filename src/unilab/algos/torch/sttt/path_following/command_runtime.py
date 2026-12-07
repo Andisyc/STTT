@@ -65,6 +65,7 @@ class CommandTrackingController:
         self.trace = deque(maxlen=config.max_trace_records)
         self.discarded_windows: Counter[str] = Counter()
         self.completed_windows = self.admitted_windows = self.updated_windows = self.rejected_windows = 0
+        self.processed_windows = 0
         self.peak_backlog = 0
         self.frozen = self._closed = self._failed = self._terminal = False
         self._before = self._record = self._version = None
@@ -109,14 +110,17 @@ class CommandTrackingController:
         if not wait and not future.done():
             return
         result = future.result()  # Surface worker exceptions; never replay a partially processed window.
+        previous_version = self.updater.actor_snapshot()[0]
         with torch.inference_mode(False):
             self.updater.publish()
         self._running = None
-        self.updated_windows += 1
+        published_version = self.updater.actor_snapshot()[0]
+        self.processed_windows += 1
+        self.updated_windows += int(published_version != previous_version)
         self.last_update = result
         self.trace.append({"event": "learning_complete", "sequence_id": window.sequence_id,
                            "window_id": window.window_id, "actor_version": window.actor_version,
-                           "published_version": self.updater.actor_snapshot()[0], "backlog": self.backlog,
+                           "published_version": published_version, "backlog": self.backlog,
                            "diagnostics": result.diagnostics, "elapsed_s": result.elapsed_s})
         if self.on_update is not None:
             self.on_update(window, result)
@@ -148,7 +152,8 @@ class CommandTrackingController:
             self.collector.cut("freeze_boundary")
         self._drain_learning()
         self.trace.append({"event": "frozen", "published_version": self.updater.actor_snapshot()[0],
-                           "updated_windows": self.updated_windows, "rejected_windows": self.rejected_windows})
+                           "processed_windows": self.processed_windows, "updated_windows": self.updated_windows,
+                           "rejected_windows": self.rejected_windows})
 
     def _admit(self, window: CommandWindow) -> None:
         self.completed_windows += 1
@@ -179,10 +184,12 @@ class CommandTrackingController:
             motion[0, i], valid[0, i, 0], age[0, i, 0] = delta, ok, seconds
         # Learning may save these tensors for backward; session act() can run under inference_mode.
         with torch.inference_mode(False), torch.no_grad():
+            velocity = self._ego.velocity_at(self._before.timestamp_ns)
             return CommandStart(obs.detach().clone(), query.action_history.detach().clone(),
                 query.history_valid_mask.detach().clone(), query.command.detach().clone(),
                 torch.as_tensor(motion, device=obs.device, dtype=obs.dtype), torch.as_tensor(valid, device=obs.device),
-                torch.as_tensor(age, device=obs.device, dtype=obs.dtype))
+                torch.as_tensor(age, device=obs.device, dtype=obs.dtype),
+                None if velocity is None else obs.new_tensor(velocity))
 
     def _observe_query(self, query: FADAFutureQuery) -> torch.Tensor:
         if self._before is None or self._record is not None:
@@ -195,6 +202,7 @@ class CommandTrackingController:
             self.collector.begin_window(self._own_start(query), snapshot)
         self._record = {"observation": _row(query.observation_history[:, -1], self.playback.spec.obs_dim, "observation"),
                         "command": _row(query.command, self.playback.spec.command_dim, "executed policy command"),
+                        "reference": query.planner_future[0].detach().clone(),
                         "residual": self._residual, "ego_motion": ego, "ego_valid": valid, "ego_age_s": age}
         return query.planner_future  # Observe, never intervene in the policy target.
 
@@ -257,6 +265,7 @@ class CommandTrackingController:
             self._before = self._record = self._version = None
             return {**(result or {}), "command_windows": self.completed_windows, "command_backlog": self.backlog,
                     "command_admitted": self.admitted_windows, "command_updated": self.updated_windows,
+                    "command_processed": self.processed_windows,
                     "command_rejected": self.rejected_windows, "command_peak_backlog": self.peak_backlog,
                     "command_discarded": sum(self.discarded_windows.values()), "command_frozen": int(self.frozen),
                     "command_actor_version": self.updater.actor_snapshot()[0]}

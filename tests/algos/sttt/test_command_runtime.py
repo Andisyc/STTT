@@ -41,13 +41,14 @@ class GatedWorker:
         return True
 
 
-def bind_command_session(directory, *, delay=0, capacity=4):
+def bind_command_session(directory, *, delay=0, capacity=4, window_steps=2):
     case = runtime_case(directory, enabled=False)
     session = create_session(case)
     playback = session.controller
-    config = PathFollowingRuntimeConfig(2, 16, capacity, 64, PoseRuntimeConfig())
+    config = PathFollowingRuntimeConfig(window_steps, 16, capacity, 64, PoseRuntimeConfig())
     poses = DelayedPoses(session.env, config.pose, delay=delay)
     worker = GatedWorker()
+    worker.window_steps = window_steps
     command = CommandTrackingController(playback, playback, session.env, worker, config, pose_runtime=poses)
     session.bind_controller(command)
     session.reset()
@@ -68,6 +69,15 @@ def test_turn_then_translate_and_delayed_label_do_not_change_query_or_actions(tm
     session, controller, worker, poses = bind_command_session(tmp_path / "cmd", delay=2)
     windows, commands, sources, applied = [], [], [], []
     controller.on_window = windows.append
+    actual = []
+    observe = controller.playback.future_transform
+
+    def record(query):
+        future = observe(query)
+        actual.append(future[0].detach().clone())
+        return future
+
+    controller.playback.future_transform = record
     # Aligned labels can exist without any raw ego receipt available to the controller.
     original_complete = poses.complete_step
     poses.complete_step = lambda control: replace(original_complete(control), received_poses=())
@@ -88,6 +98,12 @@ def test_turn_then_translate_and_delayed_label_do_not_change_query_or_actions(tm
         assert (w.start_pose.timestamp_ns, w.end_pose.timestamp_ns) == (0, 40_000_000)
         np.testing.assert_allclose(w.command_delta, [0, .02, np.pi / 2], atol=1e-7)
         np.testing.assert_allclose(w.measured_delta, [.02, .006, .02], atol=1e-7)
+        assert w.segments == ((0, 2),)
+        np.testing.assert_array_equal(w.segment_measured[0], w.measured_delta)
+        np.testing.assert_array_equal(w.segment_targets[0], w.command_delta)
+        np.testing.assert_array_equal(w.sequence["motion_valid"], [True, True])
+        torch.testing.assert_close(w.references, torch.stack(actual[:2]))
+        assert not w.references.requires_grad and not torch.is_inference(w.references)
         np.testing.assert_array_equal(w.sequence["commands"], commands[:2])
         np.testing.assert_array_equal(w.sequence["source_actions"], sources[:2])
         np.testing.assert_allclose(w.sequence["actions"], applied[:2], atol=1e-7)
@@ -147,6 +163,66 @@ def test_incomplete_pose_window_never_updates(tmp_path, invalid):
         reason = {"lost": "localization_changed", "missing": "missing_pose_interval", "terminal": "terminal"}[invalid]
         assert controller.discarded_windows[reason] == 1
         assert controller.admitted_windows == 0 and worker.processed == []
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("case", ["reversal", "missing_boundary", "multiple_reversals", "phase_only"])
+def test_segment_evidence_and_sparse_wm_supervision(tmp_path, case):
+    session, controller, worker, poses = bind_command_session(tmp_path / case, window_steps=4)
+    windows = []
+    controller.on_window = windows.append
+    worker.release.set()
+    if case == "missing_boundary":
+        complete = poses.complete_step
+
+        def drop_middle(control):
+            update = complete(control)
+            return replace(update, aligned=()) if control.transition_id in (1, 2) else update
+
+        poses.complete_step = drop_middle
+    try:
+        yaw = {"reversal": [1, 0, -1, -1], "missing_boundary": [1, 0, -1, -1],
+               "multiple_reversals": [1, -1, 1, 1], "phase_only": [1, 1, 1, 1]}[case]
+        for i, rate in enumerate(yaw):
+            session.info["commands"][:] = [0, 0, rate]
+            session.info["gait_phase"][:] = i * np.pi + .1
+            session.step_once()
+        window, = windows
+        np.testing.assert_allclose(window.measured_delta, [.04, .012, .04], atol=1e-7)
+        sparse = case == "missing_boundary"
+        np.testing.assert_array_equal(window.sequence["motion_valid"], [True, not sparse, not sparse, True])
+        if case == "reversal":
+            assert window.segments == ((0, 2), (2, 4))
+            np.testing.assert_allclose(window.segment_targets, [[0, 0, .02], [0, 0, -.04]], atol=1e-7)
+            # The second segment starts at yaw .02 rad, not along the original world axes.
+            c, s = np.cos(.02), np.sin(.02)
+            np.testing.assert_allclose(window.segment_measured,
+                [[.02, .006, .02], [c*.02 + s*.006, -s*.02 + c*.006, .02]], atol=1e-7)
+            np.testing.assert_allclose(window.sequence["path_delta"][2],
+                [c*.01 + s*.003, -s*.01 + c*.003, .01], atol=1e-7)
+        elif case == "phase_only":
+            assert window.segments == ((0, 4),)
+        else:
+            assert window.segments == ()
+            assert window.segment_targets.shape == window.segment_measured.shape == (0, 3)
+    finally:
+        session.close()
+
+
+def test_wm_only_publish_reaches_consumers_without_counting_a_planner_commit(tmp_path):
+    session, controller, worker, _ = bind_command_session(tmp_path / "wm")
+    outcomes = []
+    controller.on_update = lambda window, result: outcomes.append((window.window_id, result))
+    worker.publish = lambda: True  # WM publication succeeded; actor_snapshot() is unchanged.
+    worker.release.set()
+    try:
+        session.step_once()
+        session.step_once()
+        controller.freeze_for_evaluation()
+        assert controller.processed_windows == controller.admitted_windows == 1
+        assert controller.updated_windows == 0
+        assert outcomes == [(0, controller.last_update)]
     finally:
         session.close()
 

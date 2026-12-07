@@ -75,13 +75,17 @@ def _record_sequence(controls, records: Mapping[int, dict], *, physical_fields: 
         "window_start": np.empty(0, dtype=np.int64), "window_end": np.empty(0, dtype=np.int64),
         "window_delta": np.empty((0, 3), dtype=np.float32), "window_valid": np.empty(0, dtype=bool),
     }
+    for i, row in enumerate(rows):
+        if "path_delta" in row:
+            result["path_delta"][i] = row["path_delta"]
+            result["motion_valid"][i] = True
     return result
 
 
 def aligned_window_sequence(controls, records: Mapping[int, dict], start_pose, end_pose, *,
                             observation_dim: int, command_dim: int, allow_legacy_phase_refresh: bool = False,
                             ) -> dict[str, np.ndarray]:
-    """Assemble online evidence; only measured endpoints supervise sparse motion.
+    """Assemble online evidence from measured full-window and available tick endpoints.
 
     Records contain causal ego inputs captured at query time, never reconstructed
     from delayed labels.
@@ -134,19 +138,33 @@ class CausalEgoHistory:
                     raise ValueError("raw receive times must not move backwards")
             self.receipts.append(received)
 
-    def at(self, timestamp_ns: int) -> tuple[np.ndarray, bool, float]:
+    def _interval(self, timestamp_ns: int):
         if isinstance(timestamp_ns, bool) or not isinstance(timestamp_ns, (int, np.integer)) or timestamp_ns < 0:
             raise ValueError("decision time must be nonnegative integer nanoseconds")
         available = [r.pose for r in self.receipts if r.available_at_ns <= timestamp_ns and r.pose.timestamp_ns <= timestamp_ns]
         if not available or not available[-1].valid:
-            return np.zeros(3, dtype=np.float32), False, 0.
+            return None, None
         end = max(available, key=lambda p: p.timestamp_ns)
-        age = (timestamp_ns-end.timestamp_ns)/1e9
-        prior = next((p for p in sorted(available, key=lambda p: p.timestamp_ns, reverse=True)
-                      if p.valid and pose_identity(p) == pose_identity(end) and p.timestamp_ns < end.timestamp_ns), None)
+        prior = max((p for p in available if p.valid and pose_identity(p) == pose_identity(end)
+                     and p.timestamp_ns < end.timestamp_ns), key=lambda p: p.timestamp_ns, default=None)
+        return prior, end
+
+    def at(self, timestamp_ns: int) -> tuple[np.ndarray, bool, float]:
+        prior, end = self._interval(timestamp_ns)
+        age = 0. if end is None else (timestamp_ns - end.timestamp_ns) / 1e9
         if prior is None:
             return np.zeros(3, dtype=np.float32), False, age
         return _path_delta(prior, end), True, age
+
+    def velocity_at(self, timestamp_ns: int) -> np.ndarray | None:
+        """Causal interval velocity, expressed in the end pose's horizontal heading."""
+        prior, end = self._interval(timestamp_ns)
+        if prior is None:
+            return None
+        dx, dy, yaw = _path_delta(prior, end)
+        c, s = math.cos(yaw), math.sin(yaw)
+        return np.array([c*dx + s*dy, -s*dx + c*dy, yaw], dtype=np.float32) / (
+            (end.timestamp_ns - prior.timestamp_ns) * 1e-9)
 
 
 class _CaptureController:

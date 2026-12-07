@@ -1,16 +1,16 @@
-"""Offline frozen-policy supervision using recorded decision context."""
+"""Frozen-policy supervision using recorded decision histories."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from .pretraining_data import PretrainingBatch
-
 if TYPE_CHECKING:
     from ..path_following.latent_rollout import PlannerTrackerRollout
+    from .pretraining_data import PretrainingBatch
 
 
 @torch.no_grad()
@@ -62,14 +62,26 @@ def rolling_action_consistency_loss(rollout: PlannerTrackerRollout, batch: Pretr
     Early decisions are origin+1 through +5; late decisions are +6 onward.
     Neither branch changes the recorded SOURCE action, clock, or command history.
     """
+    return _rolling_history_action_loss(
+        rollout, prediction, batch.sequence, start_history=lambda: build_policy_start_history(batch, rollout),
+        frame_valid=batch.observation_mask[:, 1:-1], decision_mask=action_decision_mask(batch),
+        cached=batch.teacher_env_actions)
+
+
+def _rolling_history_action_loss(
+    rollout: PlannerTrackerRollout, prediction: torch.Tensor, sequence: Mapping[str, torch.Tensor], *,
+    start_history: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    frame_valid: torch.Tensor, decision_mask: torch.Tensor, cached: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Compare frozen policy decisions with all available predicted body frames substituted."""
     from ..path_following.latent_rollout import _frozen_model
 
-    row, step = action_decision_mask(batch).nonzero(as_tuple=True)
+    row, step = decision_mask.nonzero(as_tuple=True)
     error_sum = prediction[:, :0].sum()
     early_sum = late_sum = error_sum.detach()
     if row.numel():
-        observations, source, valid = build_policy_start_history(batch, rollout)
-        real = batch.sequence["observations"][:, 1:-1].detach()
+        observations, source, valid = start_history()
+        real = sequence["observations"][:, 1:-1].detach()
         student = prediction[:, :-1]
         if rollout.spec.family == "legacy":
             student = torch.cat((student[..., :64], real[..., 64:66]), -1)
@@ -79,12 +91,11 @@ def rolling_action_consistency_loss(rollout: PlannerTrackerRollout, batch: Pretr
             ledger = torch.cat((prefix[:, 1:], future), 1)
             return ledger.unfold(1, prefix.shape[1], 1).movedim(-1, 2)
 
-        cached = batch.teacher_env_actions
-        teacher = windows(observations, real) if cached is None else None
-        student = windows(observations, student)
-        source = windows(source, batch.sequence["source_actions"][:, :-1].detach())
-        valid = windows(valid, batch.observation_mask[:, 1:-1])
-        commands = batch.sequence["commands"][:, 1:].detach()
+        teacher = windows(observations.detach(), real) if cached is None else None
+        student = windows(observations.detach(), student)
+        source = windows(source.detach(), sequence["source_actions"][:, :-1].detach())
+        valid = windows(valid, frame_valid)
+        commands = sequence["commands"][:, 1:].detach()
 
         def env_action(obs, actions, mask, cmd):
             return rollout.policy_step(obs, actions, mask, cmd)[1]

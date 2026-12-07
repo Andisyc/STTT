@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 from omegaconf import OmegaConf
 
+from test_command_online import archived_anchored_checkpoint
 from test_latent_world_model import captured_query, parts
 from test_path_following_runtime import ROOT, create_session, runtime_case
 from unilab.algos.torch.distill.fada.frozen_tracker import bind_frozen_tracker, export_frozen_tracker
+from unilab.algos.torch.distill.fada.runtime_policy import get_fada_runtime_spec
+from unilab.algos.torch.sttt.path_following.command_setup import prepare_command_tracking
 from unilab.algos.torch.sttt.path_following.planner_lora import adapter_state
 from unilab.algos.torch.sttt.world_model.checkpoint import save_world_model
 
@@ -43,7 +47,8 @@ def test_oat_export_command_calibration_and_frozen_holdout(tmp_path):
         settings.pose.odometry_source = 'simulation'
         settings.tracker_checkpoint_path = str(tracker)
         settings.checkpoint_path = str(wm)
-        settings.learning = {'online': {'lora_rank': 2}}
+        settings.learning = {'online': {'lora_rank': 2, 'warmup_windows': 1, 'wm_ensemble_size': 1,
+                                        'planner_batch_windows': 1, 'tracking_tolerances': [.0001, .0001, .0001]}}
         case.cfg.path_following = settings
         session = create_session(case)
         try:
@@ -53,6 +58,8 @@ def test_oat_export_command_calibration_and_frozen_holdout(tmp_path):
                 # Change the velocity inside windows, through actual ENV command state.
                 session.env.state.info['commands'][0] = [.4, .1, .2 if step % 2 else -.1]
                 session.step_once()
+                if step % 2:
+                    session.controller.flush_learning()
             session.controller.freeze_for_evaluation()
             frozen = adapter_state(case.policy.planner)
             saved = tmp_path / 'command-calibrated.pt'
@@ -78,13 +85,35 @@ def test_oat_export_command_calibration_and_frozen_holdout(tmp_path):
         try:
             assert restored.env.cfg.reward_config.gait_frequency == restored.controller.updater.rollout.profile.gait_frequency == 1.25
             assert restored.controller.updater.published_version == published
+            _check_archived_playback(tmp_path, saved, settings, published, frozen, restored.env)
         finally:
             restored.close()
         fresh.cfg.path_following.deployment_gait_frequency_hz = 1.5
         with pytest.raises(ValueError, match='differs from the saved calibration'):
             create_session(fresh)
+
     finally:
         torch.set_num_threads(threads)
+
+
+def _check_archived_playback(tmp_path, saved, settings, published, frozen, env):
+    archive = tmp_path / 'legacy.pt'
+    archived_anchored_checkpoint(saved, archive, 5)
+    old, profile, *_ = parts(tmp_path / 'archive-source')
+    old.cfg.path_following = OmegaConf.create(OmegaConf.to_container(settings))
+    old.cfg.path_following.resume_checkpoint_path = str(archive)
+    old.cfg.path_following.learning.online.bucket_capacity = 8  # Archived script override; not a new knob.
+    kwargs = dict(cfg=old.cfg, playback_cfg=old.playback, root_dir=ROOT,
+                  checkpoint_path=tmp_path / 'archive-source' / 'policy.pt', policy=old.policy,
+                  profile=profile, spec=get_fada_runtime_spec(old.policy), device='cpu')
+    with pytest.raises(ValueError, match='frozen playback only'):
+        prepare_command_tracking(old.cfg.path_following, **kwargs)
+    old.cfg.demo = {'figure_eight': {'enabled': True}}
+    setup = prepare_command_tracking(old.cfg.path_following, **kwargs)
+    replay = setup.bind(SimpleNamespace(policy=old.policy, profile=setup.execution_profile), env)
+    assert replay.published_version == published and not replay.solver.memory.clips
+    for name, value in adapter_state(old.policy.planner).items():
+        torch.testing.assert_close(value, frozen[name], atol=0, rtol=0)
 
 
 def test_legacy_deployment_clock_keeps_source_identity(tmp_path):

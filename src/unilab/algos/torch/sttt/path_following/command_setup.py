@@ -31,6 +31,7 @@ class CommandRuntimeSetup:
     tracker_sha256: str
     execution_profile: LegacyFADAPlaybackProfile | OfficialFADAPlaybackProfile
     nominal_probe_basis_seed: int | None = None
+    frozen_playback: bool = False
 
     def bind(self, playback, env):
         if env.cfg.reward_config.gait_frequency != self.execution_profile.gait_frequency:
@@ -44,15 +45,20 @@ class CommandRuntimeSetup:
         if self.resume_checkpoint_path is None:
             return CommandLoRAUpdater(self.loaded, factory(self.loaded.model), self.learning, **identity)
         updater = CommandLoRAUpdater.restore(self.resume_checkpoint_path, factory,
-            device=str(next(self.loaded.model.parameters()).device), expected_contract=self.loaded.contract, **identity)
+            device=str(next(self.loaded.model.parameters()).device), expected_contract=self.loaded.contract,
+            frozen=self.frozen_playback, **identity)
         if updater.config != self.learning:
             raise ValueError('cannot resume command tracking with different learning settings')
+        # Binding creates a new physical environment, not a continuation of the saved pending windows.
+        if updater.config.wm_ensemble_size > 1 and not self.frozen_playback:
+            updater.begin_new_collection()
         return updater
 
 
 def prepare_command_tracking(node, *, cfg, playback_cfg, root_dir, checkpoint_path, policy, profile, spec, device):
     settings = OmegaConf.to_container(node, resolve=True) if OmegaConf.is_config(node) else dict(node)
     basis_seed = settings.pop('nominal_probe_basis_seed', None) if isinstance(settings, dict) else None
+    oat_baseline = settings.pop('frozen_oat_baseline', False) if isinstance(settings, dict) else False
     expected = {'enabled', 'mode', 'checkpoint_path', 'tracker_checkpoint_path', 'learning_config_path', 'learning',
                 'update_interval_steps', 'max_cached_queries', 'max_pending_windows', 'max_trace_records',
                 'resume_checkpoint_path', 'save_checkpoint_path', 'deployment_gait_frequency_hz', 'pose'}
@@ -83,7 +89,10 @@ def prepare_command_tracking(node, *, cfg, playback_cfg, root_dir, checkpoint_pa
             str(device) != 'cpu' or settings['deployment_gait_frequency_hz'] != 1.5 or
             OmegaConf.select(cfg, 'env.runtime_payload.enabled', default=False)):
         raise ValueError('nominal probes require the original IDM, fresh 0 kg CPU playback at 1.5 Hz')
-    if OmegaConf.select(cfg, 'demo.figure_eight.enabled', default=False) and resume is None:
+    figure_eight = OmegaConf.select(cfg, 'demo.figure_eight.enabled', default=False)
+    if oat_baseline and (not figure_eight or resume or save or not tracker):
+        raise ValueError('the frozen OAT baseline requires a figure eight, a calibrated Tracker and no STTT resume/save')
+    if figure_eight and resume is None and not oat_baseline:
         raise ValueError('the held-out figure eight requires a saved calibration in resume_checkpoint_path')
     if save is not None and save.exists() and save != resume:
         raise FileExistsError('choose a new output file or explicitly resume it')
@@ -99,15 +108,33 @@ def prepare_command_tracking(node, *, cfg, playback_cfg, root_dir, checkpoint_pa
         raise ValueError('deployment_gait_frequency_hz must be finite and positive')
     if resume is not None:
         # Resolve the execution clock before creating the environment; do not read the dense P tensor here.
-        saved_hz = checkpoint_gait_frequency(torch.load(resume, map_location='cpu', weights_only=True, mmap=True))
+        saved = torch.load(resume, map_location='cpu', weights_only=True, mmap=True)
+        saved_hz = checkpoint_gait_frequency(saved)
         if hz is not None and hz != saved_hz:
             raise ValueError('requested deployment gait frequency differs from the saved calibration')
         hz = saved_hz
+        saved_learning = CommandOnlineConfig.from_checkpoint(saved, frozen=figure_eight)
+        if save is not None and saved['schema_version'] < 7 and saved_learning.algorithm == 'anchored':
+            raise ValueError('legacy anchored playback cannot write a calibration checkpoint')
     execution_profile = profile if hz is None else replace(profile, gait_frequency=float(hz))
-    config = OmegaConf.to_container(OmegaConf.merge(OmegaConf.load(options), settings['learning']), resolve=True)
-    if not isinstance(config, dict) or set(config) != {'online'} or not isinstance(config['online'], dict):
-        raise ValueError('command learning configuration requires only an online section')
-    learning = CommandOnlineConfig.from_mapping(config['online'])
+    if resume is not None and figure_eight:
+        # A frozen demo replays its checkpoint, not the current training defaults or archived overrides.
+        learning = saved_learning
+    else:
+        defaults = OmegaConf.load(options)
+        if resume is not None:
+            # New ensemble defaults must not reinterpret a single-WM archive or change its calibrated prior.
+            for key in ('wm_ensemble_size', 'wm_prior_scale', 'wm_replay_capacity', 'wm_replay_draws'):
+                defaults.online[key] = getattr(saved_learning, key)
+        config = OmegaConf.to_container(OmegaConf.merge(defaults, settings['learning']), resolve=True)
+        if not isinstance(config, dict) or set(config) != {'online'} or not isinstance(config['online'], dict):
+            raise ValueError('command learning configuration requires only an online section')
+        if basis_seed is not None or oat_baseline:
+            config['online'].update(wm_ensemble_size=1, wm_prior_scale=None)
+        learning = CommandOnlineConfig.from_mapping(config['online'])
+        if resume is None and learning.wm_ensemble_size > 1 and learning.wm_prior_scale is None:
+            from unilab.algos.torch.sttt.world_model.command_prior_calibration import resolve_prior_scale
+            learning = replace(learning, wm_prior_scale=resolve_prior_scale(wm, learning))
     pose = PoseRuntimeConfig(**settings['pose'])
     if pose.odometry_source == 'cuvslam' and not pose.sensor.capture_initial_frame:
         raise ValueError('cuVSLAM requires initial-frame capture')
@@ -124,4 +151,5 @@ def prepare_command_tracking(node, *, cfg, playback_cfg, root_dir, checkpoint_pa
     if tracker is not None:
         bind_frozen_tracker(policy.idm, tracker, source_digest)
     return CommandRuntimeSetup(loaded, learning, runtime, resume, save, checkpoint_digest(wm),
-                               checkpoint_digest(tracker) if tracker else source_digest, execution_profile, basis_seed)
+                               checkpoint_digest(tracker) if tracker else source_digest, execution_profile,
+                               basis_seed, frozen_playback=figure_eight)

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
 from torch import nn
@@ -18,8 +18,11 @@ from unilab.algos.torch.distill.fada.runtime_policy import (
 from unilab.algos.torch.sttt.geometry import wrap_to_pi
 from unilab.algos.torch.sttt.path_following.intervention import compose_joint_position_residual
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
-from unilab.algos.torch.sttt.world_model.motion import motion_prefix
+from unilab.algos.torch.sttt.world_model.motion import motion_prefix, window_motion
 from unilab.algos.torch.sttt.world_model.types import LatentState, RolloutStart
+
+if TYPE_CHECKING:
+    from .collection import CommandWindow
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,19 @@ def _frozen_model(model: nn.Module) -> Iterator[None]:
             parameter.requires_grad_(enabled)
         for module, enabled in training:
             module.training = enabled
+
+
+def _anchored(measured: torch.Tensor, predicted: torch.Tensor) -> torch.Tensor:
+    """Measured forward value with the tangent of the corresponding prediction."""
+    return measured.detach() + (predicted - predicted.detach())
+
+
+def _motion_jacobian(motion: torch.Tensor, parameters: Sequence[nn.Parameter]) -> tuple[torch.Tensor, torch.Tensor]:
+    jacobian = motion.new_empty((motion.numel(), sum(parameter.numel() for parameter in parameters)))
+    for row in range(motion.numel()):
+        gradients = torch.autograd.grad(motion[row], parameters, retain_graph=row + 1 < motion.numel())
+        torch.cat([gradient.reshape(-1) for gradient in gradients], out=jacobian[row])
+    return motion.detach(), jacobian
 
 
 class PlannerTrackerRollout:
@@ -336,6 +352,11 @@ class PlannerTrackerRollout:
                 torch.cat((source_actions[:, 1:], source_action[:, None]), 1),
                 torch.cat((valid[:, 1:], torch.ones_like(valid[:, :1])), 1))
 
+    def planner_references(self, observations: torch.Tensor, source: torch.Tensor, valid: torch.Tensor,
+                           commands: torch.Tensor) -> torch.Tensor:
+        """Raw deployed Planner future for each recorded query; no Tracker, clip or ENV map."""
+        return invoke_fada_planner(self.policy, self.spec, observations, source, commands, history_valid_mask=valid)
+
     def policy_step(self, observations: torch.Tensor, source_actions: torch.Tensor,
                     valid: torch.Tensor, command: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Query the nominal deployed Planner–Tracker without advancing time."""
@@ -344,8 +365,7 @@ class PlannerTrackerRollout:
     def _policy_step(self, observations: torch.Tensor, source_actions: torch.Tensor,
                      valid: torch.Tensor, command: torch.Tensor, *,
                      residual: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
-        future = invoke_fada_planner(self.policy, self.spec, observations, source_actions,
-                                     command, history_valid_mask=valid)
+        future = self.planner_references(observations, source_actions, valid, command)
         if residual is not None:
             future = compose_joint_position_residual(
                 future, residual, ctrl_dt=self.profile.ctrl_dt, position_scale=self.position_scale,
@@ -442,11 +462,61 @@ class PlannerTrackerRollout:
             observation_history, action_history, history_valid_mask, commands,
             ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s,
             generator=generator, source_phases=source_phases, prior_generator=prior_generator).window_displacement[0]
-        jacobian = predicted.new_empty((3, sum(parameter.numel() for parameter in parameters)))
-        for row in range(3):
-            gradients = torch.autograd.grad(predicted[row], parameters, retain_graph=row < 2)
-            torch.cat([gradient.reshape(-1) for gradient in gradients], out=jacobian[row])
-        return predicted.detach(), jacobian
+        return _motion_jacobian(predicted, parameters)
+
+    @torch.enable_grad()
+    def linearize_anchored_windows(
+        self, windows: Sequence[CommandWindow], *, parameters: Sequence[nn.Parameter], generator: torch.Generator,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Linearize one contiguous execution; score each original segment in its own heading frame."""
+        if not windows or not parameters or any(not w.segments for w in windows):
+            raise ValueError("anchored linearization requires measured segments and ordered parameters")
+        s = windows[0].start
+        if s.observation_history.shape[0] != 1:
+            raise ValueError("anchored linearization requires one execution history")
+
+        def rows(name, dtype=None):
+            # Read each decision exactly once. The terminal observation/ego row of
+            # a window is not a second decision at the following window's first tick.
+            parts = [torch.as_tensor(w.sequence[name][:len(w.sequence["commands"])],
+                                     device=self.device, dtype=dtype or self.dtype).detach() for w in windows]
+            return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+        commands, real = rows("commands"), rows("observations")
+        actual_env, actual_source = rows("actions"), rows("source_actions")
+        ego, ego_valid, age = rows("ego_motion"), rows("ego_valid", torch.bool), rows("ego_age_s")
+        start = self.encode_command_start(s.observation_history, s.action_history, s.history_valid_mask,
+            commands[:1], ego_motion=s.ego_motion, ego_valid=s.ego_valid, ego_age_s=s.ego_age_s, generator=generator)
+        obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
+        latent = measured = start.latent
+        # Keep prior draw t paired with the unanchored baseline's draw t. The
+        # posterior uses a separate stream at the same initial RNG position.
+        posterior_rng = generator.clone_state()
+        motions = []
+        with _frozen_model(self.model), _frozen_model(self.policy.idm):
+            for t in range(len(commands)):
+                command = commands[t:t + 1]
+                source, env = self.policy_step(obs, history_actions, valid, command)
+                motions.append(self.model.motion(latent, env))
+                if t + 1 == len(commands):
+                    break
+                prior, _ = self.model.prior(latent, env, generator=generator)
+                nxt = slice(t + 1, t + 2)
+                with torch.no_grad():
+                    measured, _, _ = self.model.posterior(measured, actual_env[t:t + 1], real[nxt],
+                        ego_motion=ego[nxt], ego_valid=ego_valid[nxt], ego_age_s=age[nxt], generator=posterior_rng)
+                latent = LatentState(_anchored(measured.state, prior.state), _anchored(measured.belief, prior.belief))
+                body = _anchored(real[nxt], self.model.decode(prior))
+                obs, history_actions, valid = self.advance_history(
+                    obs, history_actions, valid, body, _anchored(actual_source[t:t + 1], source), command,
+                    next_source_phase=real[nxt, 64:66] if self.spec.family == "legacy" else None)
+        segments, offset = [], 0
+        for w in windows:
+            segments.extend((offset + a, offset + b) for a, b in w.segments)
+            offset += len(w.sequence["commands"])
+        begin, end = torch.tensor(segments, device=self.device, dtype=torch.long).T
+        motion = window_motion(torch.stack(motions, 1), begin[None], end[None]).flatten()
+        return _motion_jacobian(motion, parameters)
 
     def run(
         self,

@@ -5,7 +5,7 @@ import csv
 import hashlib
 import json
 import random
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -56,16 +56,32 @@ def command_schedule(commands, steps_per_command, eight, *, approach_s):
             *(Phase('old_command_retest', steps_per_command, cmd, i) for i, cmd in enumerate(commands))]
 
 
+def straight_left_schedule(settings, window_steps, eight):
+    """Learn straight and left; the first return to straight is already frozen."""
+    straight = np.asarray(settings['straight_command'], dtype=float)
+    left = np.asarray(settings['left_command'], dtype=float)
+    if (straight.shape != (3,) or left.shape != (3,) or not np.isfinite([straight, left]).all()
+            or straight[0] <= 0 or np.any(straight[1:] != 0) or left[2] <= 0):
+        raise ValueError('retention schedule needs a forward straight command and a positive yaw-rate command')
+    lengths = [settings[k] for k in ('straight_windows', 'left_windows', 'return_windows')]
+    if any(type(n) is not int or n <= 0 for n in lengths):
+        raise ValueError('retention schedule lengths must be positive whole windows')
+    return [Phase('calibration', lengths[0] * window_steps, straight, 0),
+            Phase('calibration', lengths[1] * window_steps, left, 1),
+            Phase('first_straight_return', lengths[2] * window_steps, straight, 0),
+            Phase('gerono_first_pass', eight.total_control_steps, None, None)]
+
+
 def frozen_schedule(controller, arm, phases):
     """The holdout iterator cannot expose its first command before admission stops and drains."""
     if arm != 'adapted':
         controller.freeze_for_evaluation()
     for phase in phases:
-        if phase.kind == 'straight_approach' and arm == 'adapted':
+        if phase.kind != 'calibration' and not controller.frozen:
             controller.freeze_for_evaluation()
         if phase.kind != 'calibration' or arm != 'adapted':
-            if not controller.frozen or controller.backlog or controller.updated_windows != controller.admitted_windows:
-                raise RuntimeError('frozen command phase has pending or uncommitted learning')
+            if not controller.frozen or controller.backlog or controller.processed_windows != controller.admitted_windows:
+                raise RuntimeError('frozen command phase has unprocessed learning')
         yield phase
 
 
@@ -183,14 +199,16 @@ def _session(node, files, root, device, deps, seed):
 
 
 def _snapshot(controller):
-    return (controller.updated_windows, controller.admitted_windows, controller.updater.wm_updates,
-            controller.updater.actor_snapshot()[0])
+    return (controller.processed_windows, controller.updated_windows, controller.admitted_windows,
+            controller.updater.wm_updates, controller.updater.actor_snapshot()[0])
 
 
 def _resources(records, controller):
     result = {'peak_backlog_windows': controller.peak_backlog, 'rejected_windows': controller.rejected_windows,
               'discarded': dict(controller.discarded_windows), 'admitted_windows': controller.admitted_windows,
-              'updated_windows': controller.updated_windows, 'final_backlog': controller.backlog}
+              'processed_windows': controller.processed_windows,
+              'nonzero_planner_commits': sum(r['planner_step_applied'] for r in records),
+              'final_backlog': controller.backlog}
     for key in ('wm_elapsed_s', 'jacobian_elapsed_s', 'solve_elapsed_s', 'elapsed_s',
                 'cuda_peak_allocated_bytes', 'process_peak_rss_bytes'):
         values = [row[key] for row in records if row.get(key) is not None]
@@ -204,10 +222,16 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
     updater = ctl.updater
     dt = float(session.env.cfg.ctrl_dt)
     limits = np.asarray(session.env.cfg.commands.vel_limit)
-    commands = np.asarray(cfg.calibration_commands, dtype=float)
+    retention = cfg.get('straight_left_retest')
     eight = FigureEightCommandProgram.from_config(FigureEightCommandConfig(**cfg.figure_eight), ctrl_dt=dt)
     eight.validate_environment(session.env.cfg, keyboard=False)
-    phases = command_schedule(commands, cfg.windows_per_command * updater.window_steps, eight, approach_s=cfg.approach_s)
+    if retention is not None and retention.enabled:
+        phases = straight_left_schedule(retention, updater.window_steps, eight)
+    else:
+        phases = command_schedule(cfg.calibration_commands, cfg.windows_per_command * updater.window_steps, eight,
+                                  approach_s=cfg.approach_s)
+    calibration = [p for p in phases if p.kind == 'calibration']
+    commands = np.stack([p.command for p in calibration])
     if np.any(commands < limits[0]) or np.any(commands > limits[1]):
         raise ValueError('calibration command exceeds the deployed environment bounds')
     pi = VelocityPI(cfg.velocity_pi, limits, ctl.config.pose.max_pose_age_s) if arm == 'velocity_pi' else None
@@ -218,6 +242,8 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
     previous = _truth(session.env)
     initial_ns = previous.timestamp_ns
     if arm == 'adapted':
+        snapshots['calibration_commands'] = commands
+        snapshots['calibration_ticks'] = [p.steps for p in calibration]
         snapshots['before_calibration'] = adapter_state(updater.model)
         snapshots['after_command'] = {}
         snapshots['theta_before'] = updater.actor_snapshot()[1].detach().cpu().clone()
@@ -226,28 +252,36 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
             digest = window_digest(window)
             snapshots['trained'].add(digest)
             diagnostics = result.diagnostics
-            records.append({k: diagnostics.get(k) for k in ('wm_elapsed_s', 'jacobian_elapsed_s', 'solve_elapsed_s',
-                         'elapsed_s', 'cuda_peak_allocated_bytes', 'process_peak_rss_bytes')})
+            applied = _write_calibration_window(window_log, window, result, settings=updater.config)
+            resources = {k: diagnostics.get(k) for k in ('wm_elapsed_s', 'jacobian_elapsed_s', 'solve_elapsed_s',
+                         'elapsed_s', 'cuda_peak_allocated_bytes', 'process_peak_rss_bytes')}
+            records.append({**resources, 'planner_step_applied': applied})
             version, vector = updater.actor_snapshot()
-            if 'theta_after' not in snapshots and bool(result.planner_step.any()):
-                if not torch.equal(vector.cpu() - snapshots['theta_before'], result.planner_step.cpu()):
+            if 'theta_after' not in snapshots and applied:
+                if version != diagnostics['new_version'] or not torch.equal(
+                        vector.cpu() - snapshots['theta_before'], result.planner_step.cpu()):
                     raise ValueError('paired diagnostic requires the actual adjacent pre/post Planner versions')
+                snapshots['pair_versions'] = [diagnostics['old_version'], version]
                 snapshots['first_update_digest'] = digest
                 snapshots['first_update_offset'] = round((int(window.sequence['timestamps_ns'][0]) - initial_ns) / (dt * 1e9))
-                snapshots['first_update_Jd'] = np.asarray(diagnostics['Jd'])
                 snapshots['theta_after'] = vector.detach().cpu().clone()
-                snapshots['pair_versions'] = [diagnostics['old_version'], version]
-        ctl.on_update = recorded
+                snapshots['first_window'] = window
+                snapshots['first_update_seed'] = diagnostics['seed']
+                snapshots['first_wm'] = (updater.wm_updates, adapter_state(updater.model))
     else:
-        # No STTT collector/optimizer/WM in either comparison's action or PI feedback loop.
         # Preserve the bound (including legacy) Planner -> Tracker call and all its history.
         ctl.freeze_for_evaluation()
         ctl.playback.future_transform = lambda query: query.planner_future
         session.bind_controller(ctl.playback)
     directory.mkdir()
     freeze = None
-    expected_updates = cfg.windows_per_command * len(commands) if arm == 'adapted' else 0
-    with (directory / 'trajectory.csv').open('w', newline='') as stream:
+    expected_updates = sum(p.steps for p in calibration) // updater.window_steps if arm == 'adapted' else 0
+    with ExitStack() as stack:
+        if arm == 'adapted':
+            window_log = stack.enter_context((directory / 'learning_windows.jsonl').open('w', encoding='utf-8'))
+            ctl.on_update = recorded
+            stack.callback(setattr, ctl, 'on_update', None)
+        stream = stack.enter_context((directory / 'trajectory.csv').open('w', newline=''))
         writer = csv.writer(stream)
         writer.writerow(['phase', 'command_index', 'step', 'timestamp_ns', 'target_vx', 'target_vy', 'target_yaw_rate',
                          'issued_vx', 'issued_vy', 'issued_yaw_rate', 'measured_vx', 'measured_vy', 'measured_yaw_rate',
@@ -257,7 +291,7 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
                 freeze = _snapshot(ctl)
                 if arm == 'adapted':
                     snapshots['after_sequence'] = adapter_state(updater.model)
-                    snapshots['final_version'] = updater.published_version
+                    snapshots['final_wm_version'] = updater.wm_updates
             score = VelocityScore()
             for step in range(phase.steps):
                 target = phase.target(step, eight)
@@ -285,9 +319,8 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
                 previous = pose
             if phase.kind == 'calibration' and phase.index < len(commands) - 1 and arm == 'adapted':
                 # Capture the WM immediately after this command, not after a later command.
-                # Only LoRA factors are copied, never P or a second model.
                 ctl.flush_learning()
-                snapshots['after_command'][phase.index] = (updater.published_version, adapter_state(updater.model))
+                snapshots['after_command'][phase.index] = (updater.wm_updates, adapter_state(updater.model))
             if freeze is not None and freeze != _snapshot(ctl):
                 raise RuntimeError('parameters or update counters changed during frozen evaluation')
             summaries.append({'phase': phase.kind, 'index': phase.index, 'target': phase.command,
@@ -295,14 +328,25 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
     resources = _resources(records, ctl)
     return {'arm': arm, 'reset_state_sha256': stamp, 'phases': summaries, 'frozen_counters': freeze,
             'velocity_axes': ['body_vx_m_s', 'body_vy_m_s', 'yaw_rate_rad_s'], 'learning_resources': resources,
-            'full_calibration_coverage': ctl.updated_windows == expected_updates and ctl.rejected_windows == 0,
+            'full_calibration_coverage': ctl.processed_windows == expected_updates and ctl.rejected_windows == 0,
             'complete': True}
 
 
-def _write_calibration_window(stream, window, result):
+def _write_calibration_window(stream, window, result, *, settings):
     times = window.sequence['timestamps_ns']
-    row = {'start_ns': int(times[0]), 'end_ns': int(times[-1]), **result.diagnostics}
+    diagnostics = result.diagnostics
+    applied = diagnostics['new_version'] == diagnostics['old_version'] + 1 and bool(result.planner_step.any())
+    row = {'start_ns': int(times[0]), 'end_ns': int(times[-1]), 'segments': list(window.segments),
+           'segment_targets': window.segment_targets.tolist(), 'segment_measured': window.segment_measured.tolist(),
+           **diagnostics, 'algorithm': settings.algorithm, 'planner_step_applied': applied}
+    if applied and settings.algorithm == 'anchored':
+        error = np.asarray(diagnostics['segmented_error']).reshape(len(window.segments), 3)
+        effect = np.asarray(diagnostics['segmented_Jd']).reshape(error.shape)
+        row['segment_linear_loss_before'] = (.5 * error**2 @ settings.axis_weights).tolist()
+        if 'segment_linear_loss_after' not in diagnostics:
+            row['segment_linear_loss_after'] = (.5 * (error + effect)**2 @ settings.axis_weights).tolist()
     print(json.dumps(row, allow_nan=False), file=stream, flush=True)
+    return applied
 
 
 def _gerono_configuration(cfg, root):
@@ -348,7 +392,7 @@ def calibrate_gerono_lap(cfg, *, root_dir):
     print(f'Calibration window log: {log_path}', flush=True)
     with log_path.open('x', encoding='utf-8') as stream, _session(node, files, root, cfg.device, None, cfg.seed) as session:
         ctl = session.controller
-        ctl.on_update = partial(_write_calibration_window, stream)
+        ctl.on_update = partial(_write_calibration_window, stream, settings=ctl.updater.config)
         route = _gerono_route(session, cfg)
         windows, remainder = divmod(route.total_control_steps, ctl.updater.window_steps)
         if not windows or remainder:
@@ -356,30 +400,46 @@ def calibrate_gerono_lap(cfg, *, root_dir):
         print(f'Calibrating one {route.duration_s:g}s lap, gait={session.env.cfg.reward_config.gait_frequency:g} Hz', flush=True)
         _advance_gerono(session, cfg, route, route.total_control_steps)
         ctl.freeze_for_evaluation()
-        if ctl.updated_windows != windows or ctl.rejected_windows:
-            raise RuntimeError(f'incomplete calibration: {ctl.updated_windows}/{windows} windows updated')
+        if ctl.processed_windows != windows or ctl.rejected_windows:
+            raise RuntimeError(f'incomplete calibration: {ctl.processed_windows}/{windows} windows processed')
         ctl.updater.save(output)
     return output
 
 
 def probe_gerono_window(cfg, *, root_dir):
     """Reconstruct one logged update, then measure its physical effect without exporting weights."""
-    from .command_evaluation_probe import _physical_pair, direction_score
+    from .command_evaluation_probe import _physical_pair, direction_score, matched_step_report
 
     root = Path(root_dir)
     with (root / cfg.calibration_log).open(encoding='utf-8') as stream:
         original = next((row for row in map(json.loads, stream) if row['window_id'] == cfg.window_id), None)
     if original is None or cfg.pose_source != 'simulation':
         raise ValueError('select an existing logged Gerono window and simulation odometry')
+    if (original.get('planner_step_applied') is False or original['new_version'] != original['old_version'] + 1
+            or not original.get('step_norm', 0) > 0):
+        raise ValueError(f"selected window has no applied Planner step: {original.get('status', 'zero step')}")
+    if original.get('planner_batch_windows', 1) > 1 and original.get('batch_tangent') != 'continuous':
+        raise ValueError('archived independent-window updates require their original solver for exact replay')
+    if original.get('algorithm') == 'anchored' and original.get('memory_kind') != 'trajectory_replay_v2':
+        raise ValueError('archived Planner updates require their original memory and solver for exact replay')
     node, files = _gerono_configuration(cfg, root)
+    if original.get('algorithm') == 'anchored':
+        OmegaConf.update(node, 'path_following.learning.planner_batch_windows',
+                         original.get('planner_batch_windows', 1), force_add=True)
     with _session(node, files, root, cfg.device, None, cfg.seed) as session:
         draws = cfg.get('planner_update_samples', 0)
         if type(draws) is not int or draws < 0 or draws == 1:
             raise ValueError('planner_update_samples must be zero (disabled) or at least two')
         comparison = {'draws': draws} if draws else None
         action_replay = {} if cfg.get('replay_wm_actions', False) else None
-        velocity_swap = {}
         ctl = session.controller
+        algorithm = ctl.updater.config.algorithm
+        if algorithm != original.get('algorithm', 'recursive_v5'):
+            raise ValueError('select the algorithm from the calibration log; archived logs require recursive_v5')
+        legacy = algorithm == 'recursive_v5'
+        if not legacy and (draws or cfg.get('velocity_readout', False)):
+            raise ValueError('sampled-P and velocity readout diagnostics require an explicit recursive_v5 baseline')
+        velocity_swap = {} if legacy else None
         route = _gerono_route(session, cfg)
         h = ctl.updater.window_steps
         start = cfg.window_id * h
@@ -387,27 +447,47 @@ def probe_gerono_window(cfg, *, root_dir):
             raise ValueError('window is outside the calibration lap')
         _advance_gerono(session, cfg, route, start)
         commands = np.stack([route.command_at_control_step(i) for i in range(start, start + h)])
-        after_env_actions = np.empty((h, *session.env.action_space.shape), dtype=np.float32)
-        policy_frames = np.empty((2, h, ctl.playback.spec.obs_dim), dtype=np.float32)
-        second_frames = policy_frames[:, 1] if h >= 2 else None
+        after_env_actions = (np.empty((h, *session.env.action_space.shape), dtype=np.float32)
+                             if legacy or action_replay is not None else None)
+        policy_frames = np.empty((2, h, ctl.playback.spec.obs_dim), dtype=np.float32) if legacy else None
+        segments = []
         window, before, after = _physical_pair(session, commands, ctl.updater.actor_snapshot()[1], None, cfg,
                                                after_env_actions=after_env_actions, policy_frames=policy_frames,
                                                sample_comparison=comparison, action_replay=action_replay,
-                                               velocity_swap=velocity_swap)
+                                               velocity_swap=velocity_swap, segment_motion=segments)
         diagnostics = ctl.last_update.diagnostics
         times = window.sequence['timestamps_ns']
         if (int(times[0]), int(times[-1])) != (original['start_ns'], original['end_ns']):
             raise ValueError('replayed window timestamps differ from calibration log')
+        linear_key = 'Jd' if legacy else 'segmented_Jd'
         for key in ('sequence_id', 'window_id', 'exec_version', 'old_version', 'new_version', 'seed',
-                    'command_delta', 'measured_delta', 'Jd', 'step_norm'):
+                    'command_delta', 'measured_delta', linear_key, 'step_norm'):
             np.testing.assert_allclose(diagnostics[key], original[key], rtol=1e-5, atol=1e-7,
                                        err_msg=f'original calibration mismatch: {key}')
+        matched = matched_step_report(ctl.updater, window, window.theta_exec, ctl.updater.actor_snapshot()[1],
+                                      diagnostics['seed'], before, after, segments)
+        # The physical pair above starts at the last window, not at the start of
+        # its batch. Its isolated Jd agrees with the solve only for a single window.
+        if matched['available'] and not legacy and len(diagnostics['batch_window_ids']) == 1:
+            recomputed = [s['linear']['anchored']['Jd'] for s in matched['segments']]
+            np.testing.assert_allclose(recomputed, np.reshape(diagnostics[linear_key], (-1, 3)), atol=1e-7, rtol=1e-5,
+                                       err_msg='matched anchored derivative differs from the committed window')
         result = {'window_id': window.window_id, 'start_ns': int(times[0]), 'end_ns': int(times[-1]),
-                'exec_version': window.actor_version, 'new_version': diagnostics['new_version'],
-                **ctl.updater.probe_committed_step(window, diagnostics, after_env_actions, second_frames),
-                **ctl.updater.probe_executed_actions(window, after_env_actions, diagnostics['seed']),
-                **direction_score(before, after, window.command_delta, np.asarray(original['Jd']),
-                                  np.asarray(ctl.updater.config.axis_weights))}
+                  'exec_version': window.actor_version, 'new_version': diagnostics['new_version'], 'algorithm': algorithm,
+                  'step_norm': diagnostics['step_norm'], 'seed': diagnostics['seed'],
+                  'post_fit_wm_version': ctl.updater.wm_updates, 'matched_step': matched}
+        if action_replay is not None:
+            if matched['available']:
+                np.testing.assert_allclose(action_replay['wm_change'], matched['free_nonlinear']['change'], atol=1e-7)
+            result['mujoco_wm_actions'] = action_replay
+        if not legacy:
+            return result
+        # Historical v5 diagnostics intentionally use its own recursive solve and full, unanchored WM.
+        second_frames = policy_frames[:, 1] if h >= 2 else None
+        result.update(ctl.updater.probe_committed_step(window, diagnostics, after_env_actions, second_frames))
+        result.update(ctl.updater.probe_executed_actions(window, after_env_actions, diagnostics['seed']))
+        result.update(direction_score(before, after, window.command_delta, np.asarray(original['Jd']),
+                                      np.asarray(ctl.updater.config.axis_weights)))
         result['per_tick_velocity_swap'] = velocity_swap
         if h >= 2:
             np.testing.assert_allclose(velocity_swap['action_delta_error_rms'][1],
@@ -418,9 +498,6 @@ def probe_gerono_window(cfg, *, root_dir):
             reference = result['second_tick_decoder_pair']['dof_vel_delta_observation_units']['new_minus_old']
             result['velocity_readout'] = evaluate_readout(session, cfg, route, window,
                 [window.sequence['actions'], after_env_actions], policy_frames, diagnostics['seed'], reference)
-        if action_replay is not None:
-            np.testing.assert_allclose(action_replay['wm_change'], result['wm_forward_change'], atol=1e-7)
-            result['mujoco_wm_actions'] = action_replay
         if comparison is not None:
             result['mean_sample_update'] = comparison
         return result
@@ -446,7 +523,7 @@ def run_command_evaluation(cfg, *, root_dir=None, playback_deps=None):
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f'command evaluation output must be empty: {output}')
     output.mkdir(parents=True, exist_ok=True)
-    report = {'format': 'sttt_command_evaluation', 'schema_version': 1, 'complete': False,
+    report = {'format': 'sttt_command_evaluation', 'schema_version': 2, 'complete': False,
               'evaluation_config': _plain(cfg), 'checkpoints': files, 'cases': []}
     _publish(output / 'summary.json', report)
     for seed in cfg.seeds:
@@ -465,7 +542,7 @@ def run_command_evaluation(cfg, *, root_dir=None, playback_deps=None):
             except Exception as exc:
                 result = {'arm': arm, 'complete': False, 'error': {'type': type(exc).__name__, 'message': str(exc)}}
             item['arms'][arm] = result
-            session = None  # Release this arm's dense covariance before constructing the next one.
+            session = None
             _publish(output / 'summary.json', report)
         if item['arms']['adapted']['complete']:
             try:

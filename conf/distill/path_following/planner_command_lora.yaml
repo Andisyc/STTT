@@ -6,6 +6,7 @@ learning_config_path: conf/sttt/planner_command_online.yaml
 deployment_gait_frequency_hz: null  # Fresh: source clock. Resume: saved calibration clock.
 learning: {}
 resume_checkpoint_path: null
+frozen_oat_baseline: false  # Evaluate the original Planner with the same calibrated Tracker.
 save_checkpoint_path: null
 update_interval_steps: null  # Exactly one update per complete WM window.
 max_cached_queries: 512

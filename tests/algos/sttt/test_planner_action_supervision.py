@@ -12,7 +12,9 @@ from unilab.algos.torch.distill.fada.playback import FADAPlaybackController
 from unilab.algos.torch.distill.fada.runtime_policy import invoke_fada_idm, invoke_fada_planner
 from unilab.algos.torch.sttt.path_following.latent_rollout import PlannerTrackerRollout
 from unilab.algos.torch.sttt.path_following.planner_lora import adapter_parameters, inject_planner_lora, inject_wm_lora
-from unilab.algos.torch.sttt.path_following.planner_losses import action_consistency_loss, identification_loss, planner_control_loss
+from unilab.algos.torch.sttt.path_following.planner_losses import (
+    action_consistency_loss, identification_loss, planner_control_loss, rolling_command_action_loss,
+)
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.world_model.action_supervision import build_policy_start_history, rolling_action_consistency_loss
 from unilab.algos.torch.sttt.world_model.learner import WorldModelLearner
@@ -342,3 +344,62 @@ def test_policy_supervision_reuses_physical_prior_and_reports_ten_tick_endpoint(
     assert supervised["first10_window_xy_squared_error_sum"].item() == pytest.approx(.1 ** 2)
     assert supervised["window_xy_squared_error_sum"].item() == pytest.approx(.7 ** 2)
     assert (supervised["action_early_count"].item(), supervised["action_late_count"].item()) == (5, 6)
+
+
+def test_command_rolling_action_uses_executed_policy_and_entire_predicted_history(decisions):
+    rollout, queries, start, batch = decisions
+    recorded = torch.cat([q.planner_future for q in queries])
+    futures = rollout.planner_references(*(torch.cat([getattr(q, name) for q in queries])
+        for name in ("observation_history", "action_history", "history_valid_mask", "command")))
+    torch.testing.assert_close(futures, recorded, atol=1e-6, rtol=1e-5)
+    # A real ENV action (e.g. a physical intervention) isn't a policy teacher.
+    batch["actions"] = batch["actions"] + .7
+    prediction = batch["observations"][:, 1:].clone()
+    prediction[:, 0, :64] += .4  # Affects three decisions, not just the first.
+    prediction[..., 64:] += 1.3
+    prediction.requires_grad_()
+    losses = {"body_prediction": prediction, "body_valid": ~batch["terminal"]}
+    result = rolling_command_action_loss(rollout, start, batch, losses)
+    terms = []
+    for t, q in enumerate(queries[1:], 1):
+        imagined = q.observation_history.clone()
+        imagined[:, -t:, :64] = prediction[:, :t, :64]
+        target = _playback_action(rollout, q, q.observation_history)
+        terms.append((_playback_action(rollout, q, imagined) - target).square().mean())
+    assert result["action_count"] == 3 and terms[-1].detach() > 0
+    expected = torch.stack(terms).mean()
+    torch.testing.assert_close(result["action_loss"], expected, atol=1e-8, rtol=2e-4)
+    expected_grad, = torch.autograd.grad(expected, prediction)
+    actual_grad, = torch.autograd.grad(result["action_loss"], prediction)
+    torch.testing.assert_close(actual_grad, expected_grad, atol=1e-8, rtol=2e-4)
+    assert not actual_grad[:, -1].any() and not actual_grad[..., 64:].any()
+    # The decision immediately before a terminal transition exists, but none
+    # reached by rolling the prior through that transition do.
+    batch["terminal"][:, 1] = True
+    cut = rolling_command_action_loss(rollout, start, batch, losses)
+    assert cut["action_count"] == 1
+    torch.testing.assert_close(cut["action_loss"], terms[0], atol=1e-8, rtol=2e-4)
+
+
+def test_identification_supervises_valid_tick_velocities_without_replacing_endpoint(decisions):
+    rollout, _, start, batch = decisions
+    with torch.no_grad():
+        for parameter in rollout.model.motion_head.parameters():
+            parameter.zero_()
+    batch["window_valid"][:] = True
+    batch["window_delta"][0, 0] = torch.tensor([.1, -.1, .2])
+    def loss(**labels):
+        return identification_loss(rollout.model, start.latent, {**batch, **labels},
+            xy_tolerance_m=.1, yaw_tolerance_rad=.2, generator=torch.Generator().manual_seed(13),
+            supervise_step_motion=bool(labels))
+    original = loss()
+    dt = rollout.model.config.ctrl_dt
+    velocity = torch.tensor([[[.05, -.1, .3], [float("nan")] * 3, [-.05, .1, -.3], [float("nan")] * 3]])
+    valid = torch.tensor([[True, False, True, False]])
+    dense = loss(path_delta=dt * velocity, motion_valid=valid)
+    assert dense["step_motion_count"] == 2
+    assert dense["step_motion_loss"].item() == pytest.approx((1 + 4 + 9) / 3)
+    assert original["motion_loss"].item() == pytest.approx(1.)
+    torch.testing.assert_close(dense["loss"], original["loss"] + dense["step_motion_loss"])
+    empty = loss(path_delta=dt * velocity, motion_valid=torch.zeros_like(valid))
+    torch.testing.assert_close(empty["loss"], original["loss"])

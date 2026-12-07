@@ -1,0 +1,11 @@
+# @package _global_
+defaults:
+  - figure_eight
+  - _self_
+
+demo:
+  figure_eight:
+    source: gerono_reference
+
+video_recording:
+  duration_s: 124.8  # Three 41.6 s laps without resetting pose or heading.

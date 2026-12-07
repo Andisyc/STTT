@@ -158,11 +158,14 @@ def test_delayed_raw_motion_is_not_an_early_encoder_input():
     history = CausalEgoHistory()
     history.add((ReceivedPose(pose(0), 20_000_000), ReceivedPose(pose(1, y=.004), 100_000_000)))
     assert not history.at(80_000_000)[1]
+    assert history.velocity_at(80_000_000) is None
     motion, valid, age = history.at(100_000_000)
     assert valid and age == pytest.approx(.08)
     np.testing.assert_allclose(motion, [.01, .004, 0.], atol=1e-7)
+    np.testing.assert_allclose(history.velocity_at(100_000_000), [.5, .2, 0.], atol=1e-6)
     history.add((ReceivedPose(pose(2, arrival_epoch=2), 120_000_000),))
     assert not history.at(120_000_000)[1]
+    assert history.velocity_at(120_000_000) is None
 
 
 def test_sequence_loss_terminal_mask_and_artifact_identity(tmp_path):
