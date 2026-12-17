@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Iterator
@@ -19,6 +19,7 @@ from unilab.algos.torch.sttt.geometry import wrap_to_pi
 from unilab.algos.torch.sttt.path_following.intervention import compose_joint_position_residual
 from unilab.algos.torch.sttt.path_following.trajectory import PathState, ReferenceTrajectory, TrajectoryConfig
 from unilab.algos.torch.sttt.world_model.motion import motion_prefix, window_motion
+from unilab.algos.torch.sttt.world_model.reference import with_planner_tangent
 from unilab.algos.torch.sttt.world_model.types import LatentState, RolloutStart
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ class PlannerRolloutResult:
     body_delta: torch.Tensor
     terminal_path: PathState | None = None
     terminal_action: torch.Tensor | None = None
+    decoded_observations: torch.Tensor | None = None
 
     @property
     def window_displacement(self) -> torch.Tensor:
@@ -76,21 +78,29 @@ class RolloutResult:
 
 
 @contextmanager
+def _eval_model(model: nn.Module) -> Iterator[None]:
+    training = tuple((module, module.training) for module in model.modules())
+    try:
+        model.eval()
+        yield
+    finally:
+        for module, enabled in training:
+            module.training = enabled
+
+
+@contextmanager
 def _frozen_model(model: nn.Module) -> Iterator[None]:
     """Freeze weights, not operations: input derivatives must cross the model."""
     parameters = tuple(model.parameters())
     requires_grad = tuple(parameter.requires_grad for parameter in parameters)
-    training = tuple((module, module.training) for module in model.modules())
-    try:
-        model.eval()
-        for parameter in parameters:
-            parameter.requires_grad_(False)
-        yield
-    finally:
-        for parameter, enabled in zip(parameters, requires_grad):
-            parameter.requires_grad_(enabled)
-        for module, enabled in training:
-            module.training = enabled
+    with _eval_model(model):
+        try:
+            for parameter in parameters:
+                parameter.requires_grad_(False)
+            yield
+        finally:
+            for parameter, enabled in zip(parameters, requires_grad):
+                parameter.requires_grad_(enabled)
 
 
 def _anchored(measured: torch.Tensor, predicted: torch.Tensor) -> torch.Tensor:
@@ -250,8 +260,9 @@ class PlannerTrackerRollout:
         ego_motion = observations.new_zeros(batch, history, 3) if ego_motion is None else ego_motion
         ego_valid = torch.zeros(batch, history, 1, device=self.device, dtype=torch.bool) if ego_valid is None else ego_valid
         ego_age_s = observations.new_zeros(batch, history, 1) if ego_age_s is None else ego_age_s
-        latent = self._encode_physical_history(
-            observations, source_actions, valid, ego_motion, ego_valid, ego_age_s, generator=None)
+        with _frozen_model(self.model):
+            latent = self._encode_physical_history(
+                observations, source_actions, valid, ego_motion, ego_valid, ego_age_s, generator=None)
         if path_state is None:
             config = TrajectoryConfig(speed_m_s=max(float(command[:, :2].norm(dim=-1).mean()), .01))
             reference = ReferenceTrajectory.generate(config, batch_size=batch, device=self.device, dtype=self.dtype)
@@ -283,9 +294,8 @@ class PlannerTrackerRollout:
                 raise ValueError(f"{name} must cover the full current [B,H,{width}] history")
         previous_valid = torch.cat((torch.zeros_like(valid[:, :1]), valid[:, :-1]), dim=1)
         env_actions = self.source_to_env(source_actions).masked_fill(~(valid & previous_valid).unsqueeze(-1), 0.)
-        with _frozen_model(self.model):
-            return self.model.encode_history(observations, env_actions, valid, ego_motion=ego_motion,
-                                             ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
+        return self.model.encode_history(observations, env_actions, valid, ego_motion=ego_motion,
+                                         ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
 
     @torch.no_grad()
     def encode_command_start(
@@ -295,6 +305,17 @@ class PlannerTrackerRollout:
         generator: torch.Generator,
     ) -> CommandRolloutStart:
         """Borrow the owned window histories; re-infer the posterior with this WM snapshot."""
+        with _frozen_model(self.model):
+            return self._encode_command_start(
+                observation_history, action_history, history_valid_mask, command,
+                ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
+
+    def _encode_command_start(
+        self, observation_history: torch.Tensor, action_history: torch.Tensor,
+        history_valid_mask: torch.Tensor, command: torch.Tensor, *,
+        ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
+        generator: torch.Generator,
+    ) -> CommandRolloutStart:
         obs, source, valid = observation_history.detach(), action_history.detach(), history_valid_mask.detach()
         self._validate_history(obs, source, valid)
         if (command.shape != (obs.shape[0], self.spec.command_dim) or command.device != self.device
@@ -396,14 +417,19 @@ class PlannerTrackerRollout:
         ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
         generator: torch.Generator, source_phases: torch.Tensor | None = None,
         prior_generator: torch.Generator | None = None,
+        _train_wm: bool = False,
+        capture_decoded: bool = False,
     ) -> PlannerRolloutResult:
-        """Replan on each recorded full command, not path feedback or replayed joint actions.
+        """Replan on each full command, not path feedback or replayed joint actions.
 
         Supply a fresh, identically seeded device generator for paired predictions. All
         categorical draws, including the initial posterior, come from that stream.
-        Legacy command_fixed clocks may restart on stop/start: supply the two recorded
+        Legacy command_fixed clocks may restart on stop/start: supply the two
         phase channels per decision, never future proprioception. Official clocks are
-        already included in the recorded 7D commands.
+        already included in the 7D commands.
+        The internal WM fit path keeps gradients through posterior/prior and
+        imagined feedback while freezing the entire Planner–Tracker. Opt-in
+        ``decoded_observations`` are raw post-tick decodes, before any phase override.
         """
         if (commands.ndim != 3 or commands.shape[0] != observation_history.shape[0] or commands.shape[1] < 1
                 or commands.shape[2] != self.spec.command_dim or commands.dtype != self.dtype
@@ -419,27 +445,39 @@ class PlannerTrackerRollout:
             source_phases = source_phases.detach()
         elif self.spec.family == "legacy" and self.profile.gait_clock_mode == "command_fixed" and commands.shape[1] > 1:
             raise ValueError("legacy command_fixed windows require the recorded source clock at each decision")
-        start = self.encode_command_start(
-            observation_history, action_history, history_valid_mask, commands[:, 0],
-            ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
-        obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
-        latent = start.latent
-        if prior_generator is not None:
-            generator = prior_generator
+        model_mode = _eval_model(self.model) if _train_wm else _frozen_model(self.model)
+        policy = self.policy if _train_wm else self.policy.idm
         source_actions, actions, motions = [], [], []
-        with _frozen_model(self.model), _frozen_model(self.policy.idm):
+        decoded_observations = [] if capture_decoded else None
+        with model_mode, _frozen_model(policy):
+            with nullcontext() if _train_wm else torch.no_grad():
+                start = self._encode_command_start(
+                    observation_history, action_history, history_valid_mask, commands[:, 0],
+                    ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
+            obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
+            latent = start.latent
+            if prior_generator is not None:
+                generator = prior_generator
             for tick, command in enumerate(commands.unbind(1)):
                 source, env, motion, latent = self._imagine_step(
                     latent, obs, history_actions, valid, command, generator=generator)
                 source_actions.append(source)
                 actions.append(env)
                 motions.append(motion)
-                if tick + 1 < commands.shape[1]:
-                    obs, history_actions, valid = self.advance_history(
-                        obs, history_actions, valid, self.model.decode(latent), source, command,
-                        next_source_phase=None if source_phases is None else source_phases[:, tick + 1])
-        return PlannerRolloutResult(actions=torch.stack(actions, 1), source_actions=torch.stack(source_actions, 1),
-                                   commands=commands, final_latent=latent, body_delta=torch.stack(motions, 1))
+                has_next_decision = tick + 1 < commands.shape[1]
+                if has_next_decision or decoded_observations is not None:
+                    decoded = self.model.decode(latent)
+                    if decoded_observations is not None:
+                        decoded_observations.append(decoded)
+                    if has_next_decision:
+                        obs, history_actions, valid = self.advance_history(
+                            obs, history_actions, valid, decoded, source, command,
+                            next_source_phase=None if source_phases is None else source_phases[:, tick + 1])
+        return PlannerRolloutResult(
+            actions=torch.stack(actions, 1), source_actions=torch.stack(source_actions, 1),
+            commands=commands, final_latent=latent, body_delta=torch.stack(motions, 1),
+            decoded_observations=None if decoded_observations is None else torch.stack(decoded_observations, 1),
+        )
 
     @torch.enable_grad()
     def linearize_command_window(
@@ -467,9 +505,16 @@ class PlannerTrackerRollout:
     @torch.enable_grad()
     def linearize_anchored_windows(
         self, windows: Sequence[CommandWindow], *, parameters: Sequence[nn.Parameter], generator: torch.Generator,
+        recovery: str = 'none',
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Linearize one contiguous execution; score each original segment in its own heading frame."""
-        if not windows or not parameters or any(not w.segments for w in windows):
+        motion = self.anchored_segment_motion(windows, generator=generator, recovery=recovery)
+        return _motion_jacobian(motion, parameters)
+
+    def anchored_segment_motion(self, windows: Sequence[CommandWindow], *, generator: torch.Generator,
+                                recovery: str = 'none', train_wm: bool = False) -> torch.Tensor:
+        """Continuous anchored forward shared by the deployed Jacobian and WM tangent training."""
+        if not windows or any(not w.segments for w in windows):
             raise ValueError("anchored linearization requires measured segments and ordered parameters")
         s = windows[0].start
         if s.observation_history.shape[0] != 1:
@@ -485,7 +530,9 @@ class PlannerTrackerRollout:
         commands, real = rows("commands"), rows("observations")
         actual_env, actual_source = rows("actions"), rows("source_actions")
         ego, ego_valid, age = rows("ego_motion"), rows("ego_valid", torch.bool), rows("ego_age_s")
-        start = self.encode_command_start(s.observation_history, s.action_history, s.history_valid_mask,
+        encode = self._encode_command_start if train_wm else self.encode_command_start
+        anchor = with_planner_tangent if train_wm else _anchored
+        start = encode(s.observation_history, s.action_history, s.history_valid_mask,
             commands[:1], ego_motion=s.ego_motion, ego_valid=s.ego_valid, ego_age_s=s.ego_age_s, generator=generator)
         obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
         latent = measured = start.latent
@@ -493,22 +540,35 @@ class PlannerTrackerRollout:
         # posterior uses a separate stream at the same initial RNG position.
         posterior_rng = generator.clone_state()
         motions = []
-        with _frozen_model(self.model), _frozen_model(self.policy.idm):
+        pitches = []
+        with (_eval_model(self.model) if train_wm else _frozen_model(self.model)), _frozen_model(self.policy.idm):
             for t in range(len(commands)):
                 command = commands[t:t + 1]
                 source, env = self.policy_step(obs, history_actions, valid, command)
                 motions.append(self.model.motion(latent, env))
-                if t + 1 == len(commands):
+                pitch_tick = recovery == 'speed_pitch' and (t < 7 or t >= 33)
+                if t + 1 == len(commands) and not pitch_tick:
                     break
                 prior, _ = self.model.prior(latent, env, generator=generator)
+                if pitch_tick:
+                    decoded = self.model.decode(prior)
+                    observed = (real[t + 1:t + 2] if t + 1 < len(commands) else
+                                torch.as_tensor(windows[-1].sequence['observations'][-1:],
+                                                device=self.device, dtype=self.dtype))
+                    gravity = anchor(observed, decoded)
+                    gravity = gravity[:, 3:6] if gravity.shape[-1] == 66 else gravity[:, -3:]
+                    # Body +x points forward; leaning back gives gravity a negative x projection.
+                    pitches.append(torch.atan2(-gravity[:, 0], gravity[:, 1:].norm(dim=1)))
+                if t + 1 == len(commands):
+                    break
                 nxt = slice(t + 1, t + 2)
-                with torch.no_grad():
+                with nullcontext() if train_wm else torch.no_grad():
                     measured, _, _ = self.model.posterior(measured, actual_env[t:t + 1], real[nxt],
                         ego_motion=ego[nxt], ego_valid=ego_valid[nxt], ego_age_s=age[nxt], generator=posterior_rng)
-                latent = LatentState(_anchored(measured.state, prior.state), _anchored(measured.belief, prior.belief))
-                body = _anchored(real[nxt], self.model.decode(prior))
+                latent = LatentState(anchor(measured.state, prior.state), anchor(measured.belief, prior.belief))
+                body = anchor(real[nxt], self.model.decode(prior))
                 obs, history_actions, valid = self.advance_history(
-                    obs, history_actions, valid, body, _anchored(actual_source[t:t + 1], source), command,
+                    obs, history_actions, valid, body, anchor(actual_source[t:t + 1], source), command,
                     next_source_phase=real[nxt, 64:66] if self.spec.family == "legacy" else None)
         segments, offset = [], 0
         for w in windows:
@@ -516,7 +576,16 @@ class PlannerTrackerRollout:
             offset += len(w.sequence["commands"])
         begin, end = torch.tensor(segments, device=self.device, dtype=torch.long).T
         motion = window_motion(torch.stack(motions, 1), begin[None], end[None]).flatten()
-        return _motion_jacobian(motion, parameters)
+        if recovery != 'none':
+            if len(motions) != 40 or recovery not in ('speed', 'speed_pitch'):
+                raise ValueError('phase-matched recovery requires 40 continuous ticks')
+            vx = torch.stack(motions)[:, 0, 0] / self.model.config.ctrl_dt
+            extra = [vx[:7].mean(), vx[33:].mean()]
+            if pitches:
+                beta = torch.cat(pitches)
+                extra.extend((beta[:7].mean(), beta[7:].mean()))
+            motion = torch.cat((motion, torch.stack(extra)))
+        return motion
 
     def run(
         self,

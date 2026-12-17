@@ -11,10 +11,15 @@ import torch
 from ..geometry import wrap_to_pi
 from ..path_following.collection import CommandWindow
 from ..path_following.planner_samples import PlannerSamples, window_samples
+from .kernel_coverage_pool import KernelCoveragePool
 from .motion import motion_prefix, window_motion
 
 
 _HISTORY = ('observation_history', 'action_history', 'history_valid_mask', 'ego_motion', 'ego_valid', 'ego_age_s')
+
+
+def _short_transport(cfg):
+    return getattr(cfg, 'history_objective_mode', None) == 'short_transport'
 
 
 def _commands_and_clock(windows):
@@ -41,7 +46,7 @@ def _predict_segments(rollout, history, commands, phases, bounds, seed):
 
 def current_motion_predictor(windows, seed, clip):
     """A missing measured start velocity precludes archiving, not evaluating the current step."""
-    if clip is not None:
+    if clip is not None and not _short_transport(clip._cfg):
         return clip.predict_segments
     first = windows[0].start
     history = {k: getattr(first, k).detach() for k in _HISTORY}
@@ -119,6 +124,7 @@ class TrajectoryClip:
     target: torch.Tensor
     _samples: PlannerSamples | None
     _cfg: object
+    guard_jacobian: torch.Tensor | None = None
 
     @classmethod
     @torch.no_grad()
@@ -129,6 +135,9 @@ class TrajectoryClip:
         if first.start.velocity is None:
             return None  # No observed starting velocity; never substitute the commanded speed or zero.
         width = len(first.sequence['commands'])
+        short = _short_transport(cfg)
+        if short and width > 10:
+            raise ValueError('short transport requires windows of at most ten ticks')
         previous = None
         segments, fractions, measured, targets = [], [], [], []
         like = first.start.observation_history
@@ -154,9 +163,12 @@ class TrajectoryClip:
             fractions.append(dt)
         commands, phases = _commands_and_clock(windows)
         clip = cls((first.sequence_id, first.window_id), first.actor_version, seed, first.theta_exec.detach(),
-                   {k: getattr(first.start, k).detach() for k in _HISTORY}, commands,
+                   {k: (torch.cat([getattr(w.start, k).detach() for w in windows]) if short
+                        else getattr(first.start, k).detach()) for k in _HISTORY}, commands,
                    phases, velocity.detach(), tuple(segments), torch.cat(fractions),
                    torch.cat(measured), torch.cat(targets), None, cfg)
+        if short:
+            return clip
         anchors = []
         for k, ticks in groupby(clip.anchor_ticks, key=lambda t: t // width):
             samples = window_samples(windows[k])
@@ -171,6 +183,16 @@ class TrajectoryClip:
     def descriptor(self):
         means = self.commands[:, :3].reshape(self._cfg.planner_batch_windows, -1, 3).mean(1)
         return (torch.cat((means, self.velocity[None])) / means.new_tensor(self._cfg.velocity_scales)).flatten()
+
+    @cached_property
+    def normalized_command(self):
+        mean = self.commands[:, :3].mean(0)
+        return mean / mean.new_tensor(self._cfg.velocity_scales)
+
+    @cached_property
+    def d_optimal_features(self):
+        u = self.normalized_command
+        return torch.cat((u.new_ones(1), u, u[-1:].square()))
 
     @cached_property
     def tolerances(self):
@@ -206,6 +228,8 @@ class TrajectoryClip:
 
     @cached_property
     def anchor_ticks(self):
+        if _short_transport(self._cfg):
+            return ()
         local_ok = _reference_ok(self.measured, self.target, self.tolerances).tolist()
         run_ok = _reference_ok(self.aggregate_segments(self.measured), self.aggregate_segments(self.target),
                                self.run_fractions[:, None] * self.measured.new_tensor(self._cfg.tracking_tolerances))
@@ -224,8 +248,23 @@ class TrajectoryClip:
         hits = _achieved(self.measured, self.target, self.tolerances).sum(1)
         return int((hits * (self._bounds[1] - self._bounds[0])).sum()) / len(self.commands)
 
+    @cached_property
+    def _short_bounds(self):
+        width = len(self.commands) // self._cfg.planner_batch_windows
+        return tuple(self._bounds[:, [j for j, (a, _) in enumerate(self.segments) if a // width == i]] - i * width
+                     for i in range(self._cfg.planner_batch_windows))
+
     def predict_segments(self, rollout):
-        """One closed-loop rollout; each scored interval is expressed in *its own* start heading."""
+        """Return local segment motions; paired predictions reuse the same seed for each start."""
+        if _short_transport(self._cfg):
+            width = len(self.commands) // self._cfg.planner_batch_windows
+            values = []
+            for i, bounds in enumerate(self._short_bounds):
+                sl = slice(i * width, (i + 1) * width)
+                history = {k: v[i:i + 1] for k, v in self.history.items()}
+                phases = None if self.source_phases is None else self.source_phases[sl]
+                values.append(_predict_segments(rollout, history, self.commands[sl], phases, bounds, self.seed + i))
+            return torch.cat(values)
         return _predict_segments(rollout, self.history, self.commands, self.source_phases, self._bounds, self.seed)
 
     def anchors(self):
@@ -237,6 +276,8 @@ class TrajectoryClip:
         state.update(history={k: x.cpu() for k, x in self.history.items()},
                      source_phases=None if self.source_phases is None else self.source_phases.cpu(),
                      samples=None if self._samples is None else {k: x.cpu() for k, x in self._samples._asdict().items()})
+        if self.guard_jacobian is not None:
+            state['guard_jacobian'] = self.guard_jacobian.cpu()
         return state
 
 
@@ -244,8 +285,32 @@ class TrajectoryMemory:
     def __init__(self, cfg):
         self.cfg = cfg
         self.clips: list[TrajectoryClip] = []  # Oldest first, including after restore.
+        self.kernel = None
+        if cfg.trajectory_sampling in ('kernel_dopt', 'mir_planner', 'kernel_farthest'):
+            self.kernel = KernelCoveragePool(cfg.trajectory_capacity, cfg.wm_replay_kernel_sigma)
+            self.clips = self.kernel.samples
+
+    def refresh_slot(self, clip):
+        """Match ordered command profiles; measured entry velocity belongs to the visit, not its key."""
+        if not self.clips or not _short_transport(self.cfg):
+            return None
+        shapes = torch.stack([c.descriptor.view(-1, 3)[:-1] for c in self.clips])
+        query = clip.descriptor.view(-1, 3)[:-1]
+        distance = (shapes - query).norm(dim=-1).amax(dim=-1)
+        # Opposite ramps represent different visits; ignore jitter in nearly constant commands.
+        a, b = shapes.diff(dim=1), query.diff(dim=0)
+        opposed = ((a * b < 0) & (a.abs() > 1e-3) & (b.abs() > 1e-3)).any(dim=(1, 2))
+        distance.masked_fill_(opposed, torch.inf)
+        i = int(distance.argmin())
+        return i if distance[i] <= 0.02 else None  # Near-duplicate visit, not kernel coverage width.
 
     def consider(self, clip: TrajectoryClip) -> bool:
+        if self.kernel is not None:
+            slot = self.refresh_slot(clip)
+            if slot is not None:
+                self.kernel.refresh(slot, clip.normalized_command, clip)
+                return True
+            return self.kernel.consider(clip.normalized_command, clip)
         if len(self.clips) == self.cfg.trajectory_capacity:
             pool = [*self.clips, clip]
             features = torch.stack([c.descriptor for c in pool])
@@ -260,9 +325,47 @@ class TrajectoryMemory:
         self.clips.append(clip)
         return True
 
+    def _select_d_optimal(self, current, slots):
+        if not slots:
+            return ()
+        phi = current.d_optimal_features
+        matrix = torch.eye(phi.numel(), device=phi.device, dtype=phi.dtype) * self.cfg.d_optimal_epsilon
+        matrix.add_(torch.outer(phi, phi))
+        features = torch.stack([self.clips[i].d_optimal_features for i in slots])
+        selected = []
+        for _ in range(min(2, len(slots))):
+            scores = (torch.linalg.solve(matrix, features.T).T * features).sum(1)
+            if selected:
+                scores[selected] = -torch.inf
+            index = int(scores.argmax())
+            if scores[index] < self.cfg.d_optimal_tau:
+                break
+            selected.append(index)
+            if len(selected) < min(2, len(slots)):
+                matrix.add_(torch.outer(features[index], features[index]))
+        return tuple((slots[i], self.clips[slots[i]]) for i in selected)
+
     def sample(self, current_clip, seed):
-        """Draw a uniform historical slot, then a random slot from the more distant half."""
+        """Select physical replay clips without replacing coverage-pool entries."""
         slots = [i for i, c in enumerate(self.clips) if c is not current_clip]
+        if self.cfg.trajectory_sampling == 'kernel_farthest' and slots:
+            slots.reverse()  # First tied maximum is the most recently admitted visit.
+            points = torch.stack([self.clips[i].normalized_command for i in slots])
+            center = points[0] if current_clip is None else current_clip.normalized_command
+            distance = (points - center).square().sum(1)
+            chosen = []
+            for k in range(min(6, len(slots))):
+                i = 0 if k == 0 and current_clip is None else int(
+                    (distance >= distance.max() - 1e-9).to(torch.uint8).argmax())
+                chosen.append(slots[i])
+                distance = distance.minimum((points - points[i]).square().sum(1))
+                distance[i] = -torch.inf
+            return tuple((i, self.clips[i]) for i in chosen)
+        if self.kernel is not None:
+            u = None if current_clip is None else current_clip.normalized_command
+            return tuple((i, self.clips[i]) for i in self.kernel.sample_slots(u, Random(seed), slots))
+        if self.cfg.trajectory_sampling == 'd_optimal' and current_clip is not None:
+            return self._select_d_optimal(current_clip, slots)
         if len(slots) < 2:
             return tuple((i, self.clips[i]) for i in slots)
         rng = Random(seed)
@@ -279,7 +382,8 @@ class TrajectoryMemory:
         return ((first, self.clips[first]), (second, self.clips[second]))
 
     def _contract(self):
-        return {'memory_version': 2, 'capacity': self.cfg.trajectory_capacity, 'window_count': self.cfg.planner_batch_windows,
+        return {'memory_version': 3 if _short_transport(self.cfg) else 2,
+                'capacity': self.cfg.trajectory_capacity, 'window_count': self.cfg.planner_batch_windows,
                 'velocity_scales': tuple(self.cfg.velocity_scales), 'tracking_tolerances': tuple(self.cfg.tracking_tolerances)}
 
     def state_dict(self):
@@ -303,11 +407,19 @@ class TrajectoryMemory:
                 sample_shapes = tuple(x.shape[1:] for x in clip.anchors())
             dtype = clip.commands.dtype
             restored.append(clip)
+        if self.kernel is not None:
+            kernel = KernelCoveragePool(self.cfg.trajectory_capacity, self.cfg.wm_replay_kernel_sigma)
+            for clip in restored:
+                kernel.consider(clip.normalized_command, clip)
+            self.kernel, restored = kernel, kernel.samples
         self.clips = restored  # Atomic: no partial pool on a malformed later row.
 
     def _restore_clip(self, row, theta, sample_shapes, dtype):
         keys = {'identity', 'version', 'seed', 'segments', 'theta', 'history', 'commands', 'source_phases',
                 'velocity', 'fractions', 'measured', 'target', 'samples', 'anchor_ticks'}
+        guard = getattr(self.cfg, 'history_objective_mode', 'transport_replay') == 'nullspace_rls'
+        if guard:
+            keys.add('guard_jacobian')
         if not isinstance(row, dict) or row.keys() != keys:
             raise ValueError('invalid saved trajectory fields')
         identity, version, seed = row['identity'], row['version'], row['seed']
@@ -333,7 +445,8 @@ class TrajectoryMemory:
             raise ValueError('invalid saved trajectory history fields')
         history = {k: tensor(row['history'][k], mask=k in ('history_valid_mask', 'ego_valid')) for k in _HISTORY}
         obs, action, mask, ego, valid, age = history.values()
-        if (not valid_history(obs, action, mask) or len(obs) != 1 or ego.shape != (*mask.shape, 3)
+        starts = self.cfg.planner_batch_windows if _short_transport(self.cfg) else 1
+        if (not valid_history(obs, action, mask) or len(obs) != starts or ego.shape != (*mask.shape, 3)
                 or age.shape != (*mask.shape, 1) or valid.shape != age.shape or bool((age < 0).any())):
             raise ValueError('invalid saved trajectory rollout history')
         actor = tensor(row['theta'], expected=theta.dtype)
@@ -345,6 +458,8 @@ class TrajectoryMemory:
         count, steps = self.cfg.planner_batch_windows, len(commands)
         _partition(segments, steps, count)
         width = steps // count
+        if _short_transport(self.cfg) and width > 10:
+            raise ValueError('invalid saved short transport horizon')
         if (dt.shape != (len(segments),) or bool((dt <= 0).any()) or measured.shape != (len(segments), 3)
                 or target.shape != measured.shape):
             raise ValueError('invalid saved trajectory durations or motion labels')
@@ -359,8 +474,11 @@ class TrajectoryMemory:
         shapes = (obs.shape[1:], action.shape[1:], mask.shape[1:], commands.shape[1:])
         if sample_shapes is not None and shapes != tuple(sample_shapes[:4]):
             raise ValueError('saved trajectory shapes differ from current policy')
+        jacobian = tensor(row['guard_jacobian'], expected=theta.dtype) if guard else None
+        if guard and jacobian.shape != (3 * len(segments), theta.numel()):
+            raise ValueError('invalid saved guard Jacobian shape')
         clip = TrajectoryClip(identity, version, seed, actor, history, commands, phases, velocity, segments,
-                              dt, measured, target, None, self.cfg)
+                              dt, measured, target, None, self.cfg, jacobian)
         ticks = list(clip.anchor_ticks)
         if (not isinstance(row['anchor_ticks'], tuple) or any(type(i) is not int for i in row['anchor_ticks'])
                 or row['anchor_ticks'] != clip.anchor_ticks):

@@ -104,7 +104,8 @@ def load_rollout(loaded: LoadedWorldModel, policy_checkpoint: str | Path, *, dev
 
 
 def build_policy_rollout(model: LatentWorldModel, contract: Mapping[str, Any],
-                         policy_checkpoint: str | Path, *, device: str | torch.device) -> PlannerTrackerRollout:
+                         policy_checkpoint: str | Path, *, device: str | torch.device,
+                         deployment_gait_frequency_hz: float | None = None) -> PlannerTrackerRollout:
     """Bind a frozen Planner–Tracker to the live WM and its archived action contract."""
     source = contract["source"]
     digest_state = hashlib.sha256()
@@ -125,6 +126,11 @@ def build_policy_rollout(model: LatentWorldModel, contract: Mapping[str, Any],
         # JSON removes tuple/list differences but retains every physical value.
         if json.loads(json.dumps(asdict(profile))) != source["source_profile"]:
             raise ValueError("reconstructed source execution profile differs")
+    if deployment_gait_frequency_hz is not None:
+        if not isinstance(profile, LegacyFADAPlaybackProfile):
+            raise ValueError("only legacy playback supports the deployment gait override")
+        # Source metadata stays immutable. Bind the effective clock before rollout caches its phase increment.
+        profile = replace(profile, gait_frequency=deployment_gait_frequency_hz)
     return PlannerTrackerRollout(model, policy, profile, source["preprocessing"],
                                  target_joint_names=source["target_joint_names"],
                                  target_default_joint_angles=source["target_default_joint_angles"],

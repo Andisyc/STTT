@@ -38,9 +38,11 @@ def learner_case(tmp_path, request):
             ensemble = mode == 'ensemble'
             updater = CommandLoRAUpdater(LoadedWorldModel(model, contract, {}), runtime,
                 CommandOnlineConfig(lora_rank=2, lora_alpha=2., sigma2=.01,
-                    algorithm='anchored' if ensemble else mode, warmup_windows=1,
+                    algorithm='anchored' if mode in ('ensemble', 'kernel') else mode, warmup_windows=1,
+                    wm_replay_mode='kernel_dopt' if mode == 'kernel' else 'none',
+                    wm_replay_draws=2 if mode == 'kernel' else 1,
                     wm_ensemble_size=2 if ensemble else 1, wm_prior_scale=.25 if ensemble else None,
-                    planner_batch_windows=2 if ensemble else 4), **proves)
+                    planner_batch_windows=2 if mode in ('ensemble', 'kernel') else 4), **proves)
             obs, actions, mask = query.observation_history, query.action_history, query.history_valid_mask
             start = CommandStart(obs, actions, mask, query.command, obs.new_zeros(1, 4, 3),
                                  torch.zeros(1, 4, 1, dtype=torch.bool), obs.new_zeros(1, 4, 1),
@@ -202,8 +204,30 @@ def test_wm_only_publications_resume_with_executed_anchor_and_unchanged_planner(
     torch.testing.assert_close(refs, met.references[:1].expand_as(refs), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize('learner_case', ['ensemble'], indirect=True)
-def test_ensemble_replays_execution_actor_and_resumes_partial_group(learner_case, tmp_path, monkeypatch):
+@pytest.mark.parametrize('learner_case', ['anchored'], indirect=True)
+@pytest.mark.parametrize('offset, expected', [(.01, 'on_target'), (.03, 'wm_prefit_unreliable')])
+def test_prefit_gate_keeps_wm_learning(learner_case, monkeypatch, offset, expected):
+    learner, window, _, _ = learner_case
+    learner.config = learner.solver.config = replace(learner.config, wm_prefit_x_tolerance_m=.02)
+    fit = learner._fit_wm
+    def record(w, batch, seed):
+        metrics = fit(w, batch, seed)
+        metrics['wm_prefit_real_actions_delta'][0] = float(w.measured_delta[0]) + (-1)**w.window_id * offset
+        return metrics
+    monkeypatch.setattr(learner, '_fit_wm', record)
+    for i in range(5):
+        w = replace(window, window_id=i, sequence={**window.sequence,
+                    'timestamps_ns': window.sequence['timestamps_ns'] + pose(2*i).timestamp_ns},
+                    start_pose=pose(2*i), end_pose=pose(2*i+2))
+        result = learner.update_window(w)
+        learner.publish()
+    assert result.diagnostics['status'] == expected
+    assert result.diagnostics['wm_prefit_x_mae_m'] == pytest.approx(offset)
+    assert learner.wm_updates == 5 and learner.published_version == 0
+
+
+@pytest.mark.parametrize('learner_case', ['ensemble', 'kernel'], indirect=True)
+def test_wm_replays_execution_actor_and_resumes_partial_group(learner_case, tmp_path, monkeypatch):
     learner, window, factory, identity = learner_case
     def next_window(index, version, theta):
         seq = {**window.sequence, 'timestamps_ns': window.sequence['timestamps_ns'] + pose(2*index).timestamp_ns,
@@ -220,15 +244,22 @@ def test_ensemble_replays_execution_actor_and_resumes_partial_group(learner_case
     version, theta = learner.actor_snapshot()
     second = next_window(1, version, theta)
     observed = []
+    weights = []
     loss = learner._wm_loss
     def capture(rollout, history, batch, rng):
         observed.append((rollout, batch['actions'][0, 0, 0].item(),
                          learner.layout.flatten(adapter_parameters(rollout.policy))))
-        return loss(rollout, history, batch, rng)
+        value, metrics = loss(rollout, history, batch, rng)
+        value.register_hook(lambda grad: weights.append(float(grad)))
+        return value, metrics
     with monkeypatch.context() as patch:
         patch.setattr(learner, '_wm_loss', capture)
         assert learner.update_window(second).diagnostics['status'] == 'collecting'
     assert {r for r, _, _ in observed} == set(learner.member_rollouts)
+    if learner.wm_pool is not None:
+        assert weights == [.5, .5]
+        assert all(int(state['step']) == 2 for state in learner.model_optimizer.state.values())
+        torch.testing.assert_close(learner.layout.flatten(learner._actor), second.theta_exec, atol=0, rtol=0)
     for rollout in learner.member_rollouts:
         teachers = {value: actor for r, value, actor in observed if r is rollout}
         for real in (window, second):
@@ -250,6 +281,10 @@ def test_ensemble_replays_execution_actor_and_resumes_partial_group(learner_case
         result = current.update_window(third)
         assert result.diagnostics['batch_window_ids'] == [1, 2] and result.diagnostics['status'] == 'on_target'
         assert result.diagnostics['wm_updates'] == 3
+        if current.wm_pool is not None:
+            assert result.diagnostics['wm_replay_weights'] == [.5, .25, .25]
+            assert set(result.diagnostics['wm_replay_keys']) == {(1, 0), (1, 1)}
+            assert all(int(state['step']) == 3 for state in current.model_optimizer.state.values())
     for a, b in zip(learner.member_rollouts, resumed.member_rollouts, strict=True):
         torch.testing.assert_close(a.model.state_dict(), b.model.state_dict(), atol=0, rtol=0)
 

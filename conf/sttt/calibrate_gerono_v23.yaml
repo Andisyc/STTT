@@ -1,0 +1,6 @@
+defaults:
+  - calibrate_gerono_v21
+  - _self_
+
+planner_history_sampling: kernel_farthest
+planner_history_yaw_guard: true

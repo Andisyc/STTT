@@ -1,0 +1,4 @@
+defaults:
+  - calibrate_gerono_v26
+  - _self_
+planner_recovery: speed

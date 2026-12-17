@@ -28,7 +28,7 @@ def test_decision_queries_pair_each_real_observation_with_preceding_source_actio
 
 
 def settings(capacity=2, count=2):
-    return SimpleNamespace(trajectory_capacity=capacity, planner_batch_windows=count,
+    return SimpleNamespace(trajectory_capacity=capacity, planner_batch_windows=count, trajectory_sampling='uniform_distant',
                            tracking_tolerances=(.1, .2, .4), velocity_scales=(2., 4., .5))
 
 
@@ -176,6 +176,121 @@ def test_reference_admission_requires_directional_progress_not_positive_world_x(
     assert clip.anchor_ticks == ((0, 4, 9) if allowed else ())
 
 
+def test_batch_gate_distinguishes_drift_from_cancelling_noise():
+    from unilab.algos.torch.sttt.world_model.anchored_online import _on_target
+    from unilab.algos.torch.sttt.world_model.command_online import CommandOnlineConfig
+    cfg = CommandOnlineConfig()
+    e = torch.tensor([[0., 0., .008]] * 4)
+    limits = e.new_tensor(cfg.tracking_tolerances).expand_as(e)
+    assert _on_target(e, limits, cfg)
+    cfg = replace(cfg, on_target_check_batch_sum=True)
+    assert not _on_target(e, limits, cfg)
+    e[::2].neg_()
+    assert _on_target(e, limits, cfg)
+    assert not _on_target(e * 3, limits, cfg)
+    e[:, 0] = .2
+    assert not _on_target(e, limits, cfg)
+    assert _on_target(e, limits, replace(cfg, axis_weights=(0., 1., 1.)))
+
+
+def test_full_pool_guard_preserves_segments_and_deflects_only_current_update():
+    from unilab.algos.torch.sttt.world_model.command_planner_step import select_step
+    from unilab.algos.torch.sttt.world_model.trajectory_objective import prepare_guard
+
+    cfg = settings(capacity=32, count=4)
+    cfg.history_objective_mode, cfg.history_nullspace_weight = 'nullspace_rls', 1.
+    cfg.axis_weights = (1., 1., 1.)
+    mem = TrajectoryMemory(cfg)
+    theta = torch.zeros(2)
+    for i in range(32):
+        clip = TrajectoryClip.from_windows(windows(cfg, first=i*4, split=True), i, cfg)
+        f = clip.fractions.to(theta)
+        raw = theta.new_zeros(len(f), 3, 2)
+        raw[:, 2, 0] = f * 3
+        raw[-2:, 2, 0].neg_()  # Net yaw sensitivity is zero; per-segment cost must survive.
+        mem.consider(replace(clip, theta=theta, guard_jacobian=raw.flatten(0, 1)))
+    restored = TrajectoryMemory(cfg)
+    restored.restore(mem.state_dict(), theta)
+    hist = prepare_guard(restored.clips, theta, cfg)
+    assert hist.weights.dot((hist.jacobian @ theta.new_tensor([1., 0.])).square()).item() == pytest.approx(9.)
+    samples = restored.clips[0].anchors()
+    def solve(error, history):
+        return select_step(theta, theta.new_tensor([0., 0., error]), theta.new_tensor([[0,0],[0,0],[1,1]]),
+            samples, lambda p, s: s.reference, history=history, axis_weights=cfg.axis_weights,
+            cg_iters=1, keep_weight=0., gamma=.01, current_limit=1., max_backtracks=0)
+    assert not solve(0., hist).step.any()
+    free, guarded = solve(1., None), solve(1., hist)
+    assert guarded.accepted and guarded.diagnostics['task_after'] < .001
+    assert abs(guarded.step[0]) < .05 * abs(free.step[0])
+
+
+def test_kernel_planner_clip_coverage_exclusion_and_restoration():
+    cfg = settings(capacity=8)
+    cfg.trajectory_sampling, cfg.wm_replay_kernel_sigma = 'kernel_dopt', .25
+    mem = TrajectoryMemory(cfg)
+    for i, speed in enumerate([-.5, .3] + [1.] * 16):
+        mem.consider(TrajectoryClip.from_windows(windows(cfg, first=2*i, speed=speed), i, cfg))
+    assert {c.seed for c in mem.clips} >= {0, 1, 17}
+    restored = TrajectoryMemory(cfg)
+    restored.restore(mem.state_dict(), mem.clips[0].theta)
+    assert [c.seed for c in restored.clips] == [c.seed for c in mem.clips]
+    seen = set()
+    for seed in range(64):
+        for current in (None, 2):
+            def slots(pool):
+                return [i for i, _ in pool.sample(None if current is None else pool.clips[current], seed)]
+            pair = slots(mem)
+            assert pair == slots(restored) and len(set(pair)) == 2 and current not in pair
+            seen.update(pair)
+    assert len(seen) == len(mem.clips)
+
+
+def test_d_optimal_replay_selection():
+    from unilab.algos.torch.sttt.world_model.command_online import CommandOnlineConfig
+    from unilab.visualization.demo_commands import FigureEightCommandConfig, FigureEightCommandProgram
+
+    cfg = CommandOnlineConfig(trajectory_sampling='d_optimal', old_reference_weight=0., planner_batch_windows=4)
+    template = TrajectoryClip.from_windows(windows(cfg, steps=10), 0, cfg)
+
+    def clip(command):
+        return replace(template, commands=torch.as_tensor(command, dtype=torch.float64).repeat(40, 1))
+
+    fast, slow = (.3, 0., math.radians(40)), (.3, 0., math.radians(-10))
+    pool = TrajectoryMemory(cfg)
+    pool.clips = [clip(fast) for _ in range(20)]
+    assert pool.sample(clip(fast), 0) == ()
+    pool.clips.append(clip(slow))
+    assert [i for i, _ in pool.sample(clip(fast), 0)] == [20]
+    assert [i for i, _ in pool.sample(clip(slow), 0)] == [0]
+    route = FigureEightCommandProgram.from_config(FigureEightCommandConfig(
+        source='mixup_0kg_long', width_m=4., height_m=2., speed_m_s=.3, segment_duration_s=.8), ctrl_dt=.02)
+    commands = torch.as_tensor(route.commands)
+    assert len(commands) == 52
+    for offset in (0, 26):
+        pool = TrajectoryMemory(cfg)
+        for t, row in enumerate(commands.roll(-offset, 0)):
+            current = clip(row)
+            chosen = pool.sample(current, 0)
+            if t in (7, 25, 47):
+                phi = current.d_optimal_features
+                matrix = cfg.d_optimal_epsilon * torch.eye(5, dtype=phi.dtype) + torch.outer(phi, phi)
+                available = list(range(len(pool.clips)))
+                report = []
+                for slot, item in chosen:
+                    features = torch.stack([pool.clips[i].d_optimal_features for i in available])
+                    gains = torch.linalg.det(matrix + features[:, :, None] * features[:, None, :]) / matrix.det() - 1
+                    score = gains[available.index(slot)]
+                    assert score >= cfg.d_optimal_tau and torch.isclose(score, gains.max())
+                    matrix += torch.outer(item.d_optimal_features, item.d_optimal_features)
+                    available.remove(slot)
+                    report.append((round(math.degrees(item.commands[0, 2]), 2), round(float(score), 2)))
+                if len(chosen) < 2 and available:
+                    f = torch.stack([pool.clips[i].d_optimal_features for i in available])
+                    assert (torch.linalg.det(matrix + f[:, :, None] * f[:, None, :]) / matrix.det() - 1).max() < cfg.d_optimal_tau
+                print(offset, t + 1, round(math.degrees(row[2]), 2), report)
+            pool.consider(current)
+
+
 def test_replay_draws_uniform_first_and_varied_distant_seconds_with_stable_slot_ids():
     cfg = settings(capacity=8)
     mem = TrajectoryMemory(cfg)
@@ -266,3 +381,101 @@ def test_pool_checkpoint_validates_before_replacing_evidence_and_restores_evicti
     for m in (mem, resumed):
         assert m.consider(new)
         assert [c.identity for c in m.clips] == [(3, 2), (3, 4)]
+
+
+def short_settings():
+    cfg = settings(capacity=3, count=4)
+    cfg.history_objective_mode = 'short_transport'
+    cfg.trajectory_sampling = 'kernel_dopt'
+    cfg.wm_replay_kernel_sigma = .25
+    return cfg
+
+
+def test_short_transport_resets_history_clock_and_draws_but_not_current_motion():
+    from unilab.algos.torch.sttt.world_model.trajectory_memory import current_motion_predictor
+
+    cfg = short_settings()
+    group = windows(cfg, legacy=True, steps=10)
+    for i, w in enumerate(group):
+        w.sequence['commands'][:, 2] = 1. if i < 2 else -1.
+    clip = TrajectoryClip.from_windows(group, 13, cfg)
+    calls = []
+    gain = torch.tensor(1., dtype=torch.float64, requires_grad=True)
+
+    def run(*, commands, source_phases, generator, observation_history, **_):
+        start = int(observation_history[0, -1, 0]) // 1000
+        n = commands.size(1)
+        calls.append((start, n, generator.initial_seed()))
+        torch.testing.assert_close(source_phases[0, 0], group[start].sequence['observations'][0, 64:66])
+        zero = gain * 0.
+        delta = torch.stack((zero, zero, gain * (.01 * (start + 1))))
+        return SimpleNamespace(body_delta=delta.expand(1, n, 3))
+
+    rollout = SimpleNamespace(device='cpu', run_command_window=run)
+    for _ in range(2):
+        motions = clip.aggregate_segments(clip.predict_segments(rollout))
+        torch.testing.assert_close(motions[:, 2], gain.new_tensor([.3, .7]))
+    assert calls == [(i, 10, 13 + i) for i in range(4)] * 2
+    torch.testing.assert_close(torch.autograd.grad(motions[1, 2], gain)[0], gain.new_tensor(.7))
+    current_motion_predictor(group, 13, clip)(rollout)
+    assert calls[-1] == (0, 40, 13)
+
+
+def test_short_memory_refreshes_entire_visit_without_merging_opposite_profiles():
+    cfg = short_settings()
+    memory = TrajectoryMemory(cfg)
+
+    def make(first, version, rising):
+        group = windows(cfg, first=first, legacy=True, steps=10)
+        for i, w in enumerate(group):
+            w.sequence['commands'][:, 2] = .02 * (1 + (i if rising else 3-i))
+            w.segment_measured[:, 2] = version * .01
+        return TrajectoryClip.from_windows([replace(w, actor_version=version, theta_exec=w.theta_exec + version)
+                                           for w in group], first, cfg)
+
+    up, down, fresh = make(0, 1, True), make(4, 2, False), make(8, 3, True)
+    fresh = replace(fresh, velocity=-up.velocity)
+    assert memory.consider(up)
+    assert memory.refresh_slot(down) is None
+    assert memory.consider(down)
+    faster = up.commands.clone()
+    faster[:, 0] += 1.
+    assert memory.refresh_slot(replace(up, commands=faster)) is None
+    assert memory.refresh_slot(fresh) == 0
+    assert memory.consider(fresh)
+    assert [c.identity for c in memory.clips] == [down.identity, fresh.identity]
+    restored = TrajectoryMemory(cfg)
+    restored.restore(memory.state_dict(), fresh.theta)
+    record = restored.clips[-1]
+    assert record.version == fresh.version and record.anchors() is None
+    for field in ('theta', 'commands', 'measured', 'source_phases', 'velocity'):
+        torch.testing.assert_close(getattr(record, field), getattr(fresh, field))
+    for key in fresh.history:
+        torch.testing.assert_close(record.history[key], fresh.history[key])
+
+
+def test_nearly_constant_command_jitter_does_not_block_refresh():
+    cfg = short_settings()
+    memory = TrajectoryMemory(cfg)
+    clip = TrajectoryClip.from_windows(windows(cfg, legacy=True), 1, cfg)
+    jitter = torch.arange(4, dtype=clip.commands.dtype).repeat_interleave(2) * 1e-5
+    old, new = clip.commands.clone(), clip.commands.clone()
+    old[:, 2], new[:, 2] = .2 + jitter, .2 - jitter
+    assert memory.consider(replace(clip, commands=old))
+    assert memory.refresh_slot(replace(clip, commands=new)) == 0
+
+
+def test_refresh_preserves_gradually_slowing_turns_and_replaces_a_revisit():
+    cfg = short_settings()
+    cfg.trajectory_capacity = 4
+    cfg.velocity_scales = (1., 1., .8)
+    memory = TrajectoryMemory(cfg)
+    clip = TrajectoryClip.from_windows(windows(cfg, legacy=True), 1, cfg)
+    visits = []
+    for version, yaw in enumerate((13.9, 7.8, 4.6, 2.8, 7.9)):
+        commands = clip.commands.clone()
+        commands[:, 2] = math.radians(yaw)
+        visit = replace(clip, commands=commands, version=version)
+        visits.append(visit)
+        assert memory.consider(visit)
+    assert memory.clips == [visits[0], visits[2], visits[3], visits[4]]

@@ -118,3 +118,54 @@ def test_gerono_refuses_wm_only_or_zero_step_before_starting_physics(tmp_path, v
     cfg = SimpleNamespace(calibration_log=log.name, window_id=0, pose_source='simulation')
     with pytest.raises(ValueError, match='no applied Planner step'):
         probe_gerono_window(cfg, root_dir=tmp_path)
+
+
+def test_shifted_calibration_preserves_session_between_laps_and_logs_prior_visit(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from omegaconf import OmegaConf
+    from unilab.algos.torch.sttt.path_following import command_evaluation as evaluation
+
+    cfg = OmegaConf.create(dict(output_checkpoint='two.pt', device='cpu', payload_kg=3., seed=0,
+                                calibration_laps=2, calibration_shift_segments=1))
+    route = SimpleNamespace(total_control_steps=2, segment_steps=1, commands=[0, 1],
+                            command_at_control_step=lambda step: np.array([step % 2, 0, 0]))
+    visits, saved, freezes = [], [], []
+
+    @contextmanager
+    def session(*_):
+        ctl = SimpleNamespace(updater=SimpleNamespace(window_steps=1, config=SimpleNamespace(algorithm='anchored'),
+                              save=lambda p: saved.append((p.name, ctl.processed_windows))), processed_windows=0,
+                              rejected_windows=0, backlog=0, collector=SimpleNamespace(at_boundary=True))
+        ctl.freeze_for_evaluation = lambda: freezes.append(ctl.processed_windows)
+        memory = {}
+        sim = SimpleNamespace(controller=ctl)
+        sim.set_external_command = lambda command: setattr(sim, 'command', int(command[0, 0]))
+
+        def step():
+            i = ctl.processed_windows
+            key = sim.command
+            visits.append((key, i))
+            window = SimpleNamespace(window_id=i, sequence={'timestamps_ns': [i, i+1]}, segments=((0, 1),),
+                                     segment_targets=np.zeros((1, 3)), segment_measured=np.ones((1, 3)))
+            diag = dict(new_version=i+1, old_version=i, segmented_error=[1., 0., 0.], segmented_Jd=[-.1, 0., 0.],
+                        batch_window_ids=[i], prior_matching_clip=memory.get(key), batch_first_measured_error=[[1., 0., 0.]])
+            ctl.updater.config.axis_weights = np.ones(3)
+            ctl.on_update(window, SimpleNamespace(diagnostics=diag, planner_step=np.ones(1)))
+            memory[key] = [0, i, i]
+            ctl.processed_windows += 1
+
+        sim.step_once = step
+        yield sim
+
+    monkeypatch.setattr(evaluation, '_gerono_configuration', lambda *_: (None, {}))
+    monkeypatch.setattr(evaluation, '_session', session)
+    monkeypatch.setattr(evaluation, '_gerono_route', lambda *_: route)
+    monkeypatch.setattr(evaluation, '_load_check', lambda *_: None)
+    path = evaluation.calibrate_gerono_lap(cfg, root_dir=tmp_path)
+    logs = [json.loads(line) for line in path.with_suffix('.windows.jsonl').read_text().splitlines()]
+    assert visits == [(1, 0), (0, 1), (1, 2), (0, 3)]
+    assert saved == [('two_lap1.pt', 2), ('two_lap2.pt', 4), ('two.pt', 4)] and freezes == [4]
+    assert [(r['lap'], r['window_in_lap'], r['prior_matching_lap']) for r in logs] == [
+        (1, 0, None), (1, 1, None), (2, 0, 1), (2, 1, 1)]
+    assert logs[2]['prior_matching_clip'] == [0, 0, 0] and logs[2]['old_version'] == 2
+    assert logs[2]['batch_first_measured_error'] == [[1., 0., 0.]] and logs[2]['lap_elapsed_s'] >= 0

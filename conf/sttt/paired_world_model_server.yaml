@@ -1,0 +1,10 @@
+defaults:
+  - paired_world_model
+  - _self_
+
+# Match the CPU pilot except for the training device and duration. Keep the original splits.
+device: cuda:0
+training:
+  max_updates: 2000
+paired:
+  capture_dir: outputs/paired_wm_20261218_035008_252236/forks

@@ -45,7 +45,7 @@ def prepare(clips, theta=None, *, slots=None, axis_weights=(1., 1., 1.), keep_we
     parameter = torch.nn.Parameter(theta.clone())
     layout = ParameterLayout(('adapter',), (tuple(theta.shape),))
     history = prepare_history(SimpleNamespace(clips=clips), parameter, layout, (parameter,), theta,
-                              SimpleNamespace(axis_weights=axis_weights, keep_weight=keep_weight),
+                              SimpleNamespace(axis_weights=axis_weights, keep_weight=keep_weight, reference_weight=keep_weight),
                               selected=tuple((slot, clips[slot]) for slot in (range(len(clips)) if slots is None else slots)))
     return history, parameter
 
@@ -57,6 +57,24 @@ def solve(current, *clips, error=(-1., 0., 0.), reference=linear, slots=None, ja
     j = torch.tensor([[1.], [0.], [0.]]).repeat(len(error) // 3, 1) if jacobian is None else jacobian
     history, _ = prepare(clips, slots=slots, axis_weights=config['axis_weights'], keep_weight=config['keep_weight'])
     return select_step(torch.zeros(1), torch.tensor(error), j, current, reference, history=history, **config)
+
+
+def test_anchors_only_uses_saved_references_without_historical_motion():
+    from unilab.algos.torch.sttt.world_model.command_online import CommandOnlineConfig
+
+    cfg = CommandOnlineConfig(history_objective_mode='anchors_only', old_reference_weight=1.)
+    old = samples([1.])._replace(reference=torch.ones(1, 1, 1))
+    memory = SimpleNamespace(clips=[clip(saved=old), clip()])
+    theta = torch.ones(1)
+    hist = prepare_history(memory, None, None, (), theta, cfg, selected=tuple(enumerate(memory.clips)))
+    assert hist.runs == hist.jacobian.numel() == hist.error.numel() == hist.weights.numel() == 0
+    assert len(hist.anchors) == 1
+    for error in (0., -.5):
+        res = select_step(theta, torch.tensor([error, 0., 0.]), torch.tensor([[1.], [0.], [0.]]),
+            old, linear, history=hist, axis_weights=(1., 1., 1.), cg_iters=4, gamma=1.,
+            keep_weight=1., current_limit=1., max_backtracks=0)
+        assert res.diagnostics['solver'] == 'joint_gn_cg'
+        assert res.step.item() == pytest.approx(-error / 3, abs=1e-6)
 
 
 def test_segmented_joint_solve_includes_saved_residual_and_curvature():
@@ -301,3 +319,88 @@ def test_recorded_on_target_motion_is_a_soft_residual_not_a_projected_constraint
                          keep_weight=1., current_limit=1., max_backtracks=0)
     assert result.accepted
     torch.testing.assert_close(result.step, torch.tensor([.4, -.2]))
+
+
+def test_farthest_history_covers_distinct_commands_despite_duplicates():
+    from unilab.algos.torch.sttt.world_model.trajectory_memory import TrajectoryMemory
+
+    memory = TrajectoryMemory(SimpleNamespace(trajectory_sampling='kernel_farthest',
+                              trajectory_capacity=32, wm_replay_kernel_sigma=.25))
+    ys = [-3., -1., -.2, .2, 1., 3.]
+    memory.clips.extend(SimpleNamespace(normalized_command=torch.tensor([0., 0., y])) for y in ys * 4)
+    current = SimpleNamespace(normalized_command=torch.zeros(3))
+    for query in (current, None):
+        chosen = [i for i, _ in memory.sample(query, 200)]
+        assert sorted(chosen) == list(range(18, 24))  # One per command, all from the latest visit.
+    older, newer = memory.clips[:2]
+    older.normalized_command = torch.tensor([1. + 1e-10], dtype=torch.float64)
+    newer.normalized_command = torch.tensor([1.], dtype=torch.float64)
+    current.normalized_command = torch.zeros_like(newer.normalized_command)
+    memory.clips[:] = [older, newer]
+    assert memory.sample(current, 200)[0][1] is newer
+
+
+def test_history_yaw_guard_backtracks_in_window_normalized_units():
+    from unilab.algos.torch.sttt.world_model.trajectory_objective import HistoryObjective, _yaw_bounds
+
+    target = torch.tensor([[0., 0., .2]])
+    fractions = torch.tensor([[4.]])
+    err = torch.zeros(1, 2)
+    bounds = _yaw_bounds(err, torch.zeros_like(target), target, fractions, .01)
+    assert bounds[0].isinf() and bounds[1].item() == pytest.approx(.005)
+    assert _yaw_bounds(err, target, target, fractions, .01)[1].isinf()
+    hist = HistoryObjective(err.flatten(), torch.tensor([[0.], [1.]]), torch.zeros(2), 1, (), (), bounds)
+    def candidate(n):
+        return select_step(torch.zeros(1), torch.tensor([-.04, 0., 0.]), torch.tensor([[1.], [0.], [0.]]),
+            samples([0.]), linear, history=hist, axis_weights=(1., 1., 1.), cg_iters=4,
+            gamma=1., keep_weight=0., current_limit=1., max_backtracks=n)
+    assert not candidate(0).accepted
+    res = candidate(4)
+    assert res.accepted and 0 < res.step.item() <= .005001
+
+
+def test_forward_projection_keeps_orthogonal_yaw_improvement():
+    j = torch.tensor([[1., 0.], [0., 0.], [-1., 1.]])
+    res = select_step(torch.zeros(2), torch.tensor([-.02, 0., -.1]), j, samples([0.]), linear,
+                      axis_weights=(0., 1., 1.), gamma=.01, cg_iters=4, keep_weight=0.,
+                      current_limit=1., max_backtracks=0, forward_guard=tuple(torch.tensor([v]) for v in (.05, .03, 1.)))
+    assert res.accepted and res.diagnostics['forward_stall_projected']
+    torch.testing.assert_close(res.step, torch.tensor([0., .1 / (2 + .01)]))
+
+
+@pytest.mark.parametrize('attempts,accepted', [(0, False), (6, True)])
+def test_forward_guard_does_not_cancel_one_stalling_segment_against_another(attempts, accepted):
+    j = torch.tensor([[2.], [0.], [1.], [-1.], [0.], [1.]])
+    guard = tuple(torch.tensor(v) for v in ([.06, .06], [.03, .0121], [.5, .5]))
+    res = solve(samples([0.]), jacobian=j, error=(-.03, 0., -.053, -.0479, 0., -.053),
+                axis_weights=(0., 1., 1.), gamma=.001, max_backtracks=attempts, forward_guard=guard)
+    assert res.accepted == accepted and not res.diagnostics['forward_stall_projected']
+    if accepted:
+        assert 0 < res.step.item() <= .0025
+    else:
+        assert res.diagnostics['rejection'] == 'forward_stall_guard'
+
+
+@pytest.mark.parametrize('measured,target,error', [(-.02, .05, -.01), (.10, .05, .01), (.02, .05, -.01)])
+def test_forward_guard_allows_partial_recovery_and_unrestricted_steps(measured, target, error):
+    opts = dict(jacobian=torch.tensor([[1.], [0.], [1.]]), error=(measured-target, 0., error),
+                axis_weights=(0., 1., 1.))
+    ordinary = solve(samples([0.]), **opts)
+    guarded = solve(samples([0.]), **opts, forward_guard=tuple(torch.tensor([v]) for v in (target, measured, 1.)))
+    assert guarded.accepted and torch.equal(guarded.step, ordinary.step)
+
+
+def test_directional_history_jointly_preserves_forward_and_old_yaw():
+    from unilab.algos.torch.sttt.world_model.trajectory_objective import HistoryObjective
+
+    # Preferred step points along (0,1,1). Enforcing x+y<=0 alone would reduce x;
+    # combined with x>=0, the closest feasible step retains only its third axis.
+    j = torch.tensor([[1., 0., 0.], [0., 0., 0.], [0., 1., 1.]])
+    rows = torch.tensor([[1., 1., 0.], [2., 2., 0.]])
+    hist = HistoryObjective(torch.empty(0), torch.empty((0, 3)), torch.empty(0), 0, (), (),
+                            directional_yaw_rows=rows)
+    res = select_step(torch.zeros(3), torch.tensor([-.02, 0., -.1]), j, samples([0.]), linear,
+                      history=hist, axis_weights=(0., 1., 1.), gamma=.01, cg_iters=4, keep_weight=0.,
+                      current_limit=1., max_backtracks=0, forward_guard=tuple(torch.tensor([v]) for v in (.05, .03, 1.)))
+    assert res.accepted and res.diagnostics['joint_projection_active']
+    torch.testing.assert_close(res.step, torch.tensor([0., 0., .1 / 2.01]))

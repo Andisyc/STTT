@@ -11,5 +11,7 @@ pose_source: simulation
 payload_kg: 3.0
 device: cpu
 seed: 0
+calibration_laps: 1
+calibration_shift_segments: 0
 source_overrides: []
 figure_eight: {source: mixup_0kg_long, width_m: 4.0, height_m: 2.0, speed_m_s: 0.3, segment_duration_s: 0.8}

@@ -37,7 +37,7 @@ def main():
     print(f'{path}: scale={report["prior_scale"]:g}  axis/tolerance={report["tolerance_ratio"]}  '
           f'paired response std [m,m,rad]={report["response_delta_std"]}')
     if not report['in_band']:
-        raise SystemExit('No tested scalar put all three axes in the requested nominal range; report retained.')
+        raise SystemExit('No tested scale met the geometric-mean and individual-axis bounds; report retained.')
 
 
 if __name__ == '__main__':

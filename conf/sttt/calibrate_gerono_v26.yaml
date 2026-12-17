@@ -1,0 +1,19 @@
+defaults:
+  - calibrate_gerono_v21
+  - _self_
+
+figure_eight:
+  source: gerono_reference
+calibration_laps: 2
+calibration_shift_segments: 26
+lex_calibration_path: outputs/gerono/26_lexicographic/reference_calibration.yaml
+planner_recovery: none
+source_overrides:
+  - ++path_following.learning.online.planner_solver_mode=lexicographic
+  - ++path_following.learning.online.lex_recovery=${planner_recovery}
+  - ++path_following.learning.online.axis_weights=[1.0,1.0,1.0]
+  - ++path_following.learning.online.tracking_tolerances=[0.01,0.01,0.02]
+  - ++path_following.learning.online.planner_batch_windows=4
+  - ++path_following.learning.online.wm_ensemble_size=1
+  - ++path_following.learning.online.wm_replay_mode=kernel_dopt
+  - ++path_following.learning.online.wm_replay_draws=2

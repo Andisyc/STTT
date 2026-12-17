@@ -50,7 +50,7 @@ class CommandRuntimeSetup:
         if updater.config != self.learning:
             raise ValueError('cannot resume command tracking with different learning settings')
         # Binding creates a new physical environment, not a continuation of the saved pending windows.
-        if updater.config.wm_ensemble_size > 1 and not self.frozen_playback:
+        if (updater.config.wm_ensemble_size > 1 or updater.config.wm_replay_mode == 'kernel_dopt') and not self.frozen_playback:
             updater.begin_new_collection()
         return updater
 
@@ -123,8 +123,14 @@ def prepare_command_tracking(node, *, cfg, playback_cfg, root_dir, checkpoint_pa
     else:
         defaults = OmegaConf.load(options)
         if resume is not None:
-            # New ensemble defaults must not reinterpret a single-WM archive or change its calibrated prior.
-            for key in ('wm_ensemble_size', 'wm_prior_scale', 'wm_replay_capacity', 'wm_replay_draws'):
+            # Resume the archived dynamics and sampling policy, not today's defaults.
+            for key in ('wm_ensemble_size', 'wm_prior_scale', 'wm_replay_capacity', 'wm_replay_draws',
+                        'wm_replay_mode', 'wm_replay_kernel_sigma',
+                        'on_target_check_batch_sum', 'history_objective_mode', 'history_nullspace_weight',
+                        'wm_prefit_x_tolerance_m', 'axis_weights', 'history_yaw_guard', 'forward_stall_guard',
+                        'history_directional_yaw',
+                        'planner_solver_mode', 'lex_reference_scales', 'lex_step_limit', 'lex_slot_limit',
+                        'trajectory_sampling', 'd_optimal_epsilon', 'd_optimal_tau', 'old_reference_weight'):
                 defaults.online[key] = getattr(saved_learning, key)
         config = OmegaConf.to_container(OmegaConf.merge(defaults, settings['learning']), resolve=True)
         if not isinstance(config, dict) or set(config) != {'online'} or not isinstance(config['online'], dict):

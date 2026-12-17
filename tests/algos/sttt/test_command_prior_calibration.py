@@ -23,15 +23,24 @@ def test_offline_nominal_scale_and_paired_response_use_same_physical_artifact(tm
     (capture / 'capture.json').write_text(json.dumps({'source_config': source, 'condition': 'nominal'}))
     cfg = CommandOnlineConfig(algorithm='anchored', wm_ensemble_size=4)
     report = calibrate_nominal_prior(wm, policy, [capture], cfg, windows=2)
-    ratios = torch.tensor(report['tolerance_ratio'])
-    assert report['in_band'] == bool(((ratios >= .5) & (ratios <= 1)).all())
+    ratios = torch.tensor(report['tolerance_ratio'], dtype=torch.float64)
+    assert report['in_band'] == bool(.5**3 <= ratios.prod() <= 1 and ((.25 <= ratios) & (ratios <= 2.)).all())
     assert all(v > 0 for v in report['response_delta_std'])
     wm.with_suffix('.prior.json').write_text(json.dumps(report))
     if report['in_band']:
         assert resolve_prior_scale(wm, cfg) == report['prior_scale']
     else:
-        with pytest.raises(ValueError, match='per-axis tolerance'):
+        with pytest.raises(ValueError, match='geometric-mean'):
             resolve_prior_scale(wm, cfg)
+    for values, allowed in (([1.0932, .4602, .5298], True), ([.24, 1.5, 1.5], False),
+                            ([2.01, .6, .6], False), ([.4]*3, False), ([1.1]*3, False),
+                            ([.25, .5, 1.], True), ([2., 1., .5], True)):
+        wm.with_suffix('.prior.json').write_text(json.dumps(dict(report, tolerance_ratio=values, in_band=not allowed)))
+        if allowed:
+            assert resolve_prior_scale(wm, cfg) == report['prior_scale']
+        else:
+            with pytest.raises(ValueError, match='geometric-mean'):
+                resolve_prior_scale(wm, cfg)
     with pytest.raises(ValueError, match='differs'):
         resolve_prior_scale(wm, replace(cfg, rollout_seed=1))
     (capture / 'capture.json').write_text(json.dumps({'source_config': source, 'payload_kg': 3}))

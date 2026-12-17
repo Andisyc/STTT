@@ -1,0 +1,7 @@
+defaults:
+  - calibrate_gerono_v23
+  - _self_
+
+planner_forward_stall_guard: true
+figure_eight:
+  source: gerono_reference

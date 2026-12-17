@@ -52,9 +52,9 @@ class CandidateStep:
 Reference = Callable[[torch.Tensor, PlannerSamples], torch.Tensor]
 
 
-def _reference_scale_sq(samples):
+def reference_scale_sq(reference):
     # Absolute RMS for quiet/small references, relative RMS for large ones. No division by a near-zero future.
-    return samples.reference.detach().flatten(1).square().mean(1).clamp_min_(1.)
+    return reference.detach().flatten(1).square().mean(1).clamp_min_(1.)
 
 
 def _reference_error(theta, samples, planner_reference):
@@ -105,6 +105,43 @@ def _joint_gn_step(theta, j, e, old, reference, frame_weight, scale_sq, gamma, m
         return d, max_iters
 
 
+def _project_halfspaces(d, rows):
+    """Euclidean projection onto A d <= 0 via the small nonnegative dual."""
+    import numpy as np
+
+    if not len(rows) or not (rows @ d > 0).any():
+        return d
+    a = rows.double()
+    norms = a.norm(dim=1)
+    a = a[norms > 0] / norms[norms > 0, None]
+    gram = (a @ a.T).cpu().numpy()
+    rhs = (a @ d.double()).cpu().numpy()
+    # Lawson–Hanson active set on the small dual Gram matrix. Only the
+    # final correction multiplies a parameter-sized vector.
+    active = np.zeros(len(rhs), dtype=bool)
+    multipliers = np.zeros_like(rhs)
+    tol = 1e-12 * max(float(d.norm()), 1e-15)
+    for _ in range(4 * len(rhs) ** 2 + 1):
+        violation = rhs - gram @ multipliers
+        outside = np.where(active, -np.inf, violation)
+        if outside.max() <= tol:
+            return (d.double() - a.T @ a.new_tensor(multipliers)).to(d)
+        active[outside.argmax()] = True
+        while active.any():
+            trial = np.zeros_like(rhs)
+            trial[active] = np.linalg.lstsq(gram[np.ix_(active, active)], rhs[active], rcond=1e-13)[0]
+            negative = active & (trial <= 0)
+            if not negative.any():
+                multipliers = trial
+                break
+            denom = multipliers[negative] - trial[negative]
+            alpha = np.divide(multipliers[negative], denom, out=np.zeros_like(denom), where=denom > 0).min()
+            multipliers += alpha * (trial - multipliers)
+            active &= multipliers > tol
+            multipliers[~active] = 0
+    return None
+
+
 def _log_member_motion(diagnostics, name, motion):
     # Each row in the log is one physical segment [x, y, yaw], not an average across time.
     std, mean = torch.std_mean(motion.reshape(len(motion), -1, 3), dim=0, correction=0)
@@ -119,6 +156,7 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
                 axis_weights: Sequence[float], cg_iters: int, keep_weight: float, gamma: float,
                 current_limit: float, max_backtracks: int, backtrack_factor: float = .5,
                 window_count: int = 1,
+                forward_guard: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
                 candidate_evaluator: Callable[[torch.Tensor], torch.Tensor] | None = None) -> CandidateStep:
     """Fit weighted member tangents and historical costs, then check the representable step.
 
@@ -140,7 +178,7 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
     if (not theta0.is_floating_point() or theta0.ndim != 1 or type(window_count) is not int or window_count < 1
             or e.ndim != 1 or len(e) % 3 or not 3 * window_count <= len(e) <= 6 * window_count
             or j.ndim != 3 or len(j) < 1 or j.shape[1:] != (len(e), len(theta0))
-            or weights.shape != (3,) or not bool((weights > 0).all())
+            or weights.shape != (3,) or bool((weights < 0).any()) or not bool((weights > 0).any())
             or any(not bool(x.isfinite().all()) for x in (theta0, e, j, weights))):
         raise ValueError('invalid execution vector, segmented error, Jacobian or physical-axis weights')
     weights = weights.repeat(len(e) // 3) / window_count
@@ -155,7 +193,7 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
         diagnostics['rejection'] = reason
         return CandidateStep(torch.zeros_like(theta0), False, diagnostics)
 
-    current_scale = _reference_scale_sq(current)
+    current_scale = reference_scale_sq(current.reference)
     # Stack only the current rows with weight W/M. History, reference and ridge occur once.
     scale = (weights / len(j)).sqrt()
     jw = (j * scale[:, None]).flatten(0, 1)
@@ -177,7 +215,7 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
         # Query all saved decisions in one Planner batch. A clip's total
         # weight does not depend on how many successful decisions it saved.
         old = anchors[0] if len(anchors) == 1 else PlannerSamples.cat(anchors)
-        old_scale = _reference_scale_sq(old)
+        old_scale = reference_scale_sq(old.reference)
         frame_weight = torch.cat([theta0.new_full((len(batch.command),),
             keep_weight / (len(anchors) * len(batch.command))) for batch in anchors])
         d, iterations = _joint_gn_step(theta0, jw, ew, old, planner_reference, frame_weight, old_scale,
@@ -192,6 +230,28 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
         return reject('invalid_gn_step')
 
     with torch.no_grad():
+        rows = history.directional_yaw_rows if history is not None else None
+        if forward_guard is not None:
+            target_x, measured_x, fractions = forward_guard
+            x_rows = j[0, 0::3]
+            forward = target_x > 0
+            slow = measured_x < target_x
+            diagnostics['forward_stall_projected'] = False
+            if target_x.sum() > 0 and measured_x.sum() < target_x.sum():
+                g = x_rows.sum(0)
+                change = g.dot(d)
+                if rows is not None:
+                    rows = torch.cat((rows, -g[None]))
+                    diagnostics['forward_stall_projected'] = bool(change < 0)
+                elif change < 0:
+                    d = d - (change / g.dot(g)) * g
+                    diagnostics['forward_stall_projected'] = True
+        if rows is not None:
+            diagnostics['directional_guard_rows'] = len(history.directional_yaw_rows)
+            diagnostics['joint_projection_active'] = bool((rows @ d > 0).any())
+            d = _project_halfspaces(d, rows)
+            if d is None:
+                return reject('joint_projection_failed')
         ref_before = 0.
         if anchors:
             baseline = _relative_mse(theta0, old, planner_reference, old_scale)
@@ -204,7 +264,21 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
             proposed = theta0 + (d if attempt == 0 else d * backtrack_factor**attempt)
             applied = proposed - theta0
             diagnostics['backtracks'] = attempt
+            if rows is not None and len(rows):
+                # Applying a displacement to FP32 weights may round the actual step.
+                tolerance = 8 * torch.finfo(applied.dtype).eps * rows.norm(dim=1) * d.norm()
+                if (rows @ applied > tolerance).any():
+                    reason = 'directional_guard'
+                    continue
             delta = None
+            if forward_guard is not None:
+                dx = x_rows @ applied
+                unsafe = torch.where(measured_x > 0, measured_x + dx <= 0, dx <= 0)
+                if (forward & (unsafe | (slow & (dx < -.005 * fractions)))).any():
+                    reason = 'forward_stall_guard'
+                    base_diag['forward_stall_backtracks'] = base_diag.get('forward_stall_backtracks', 0) + 1
+                    diagnostics['forward_stall_backtracks'] = base_diag['forward_stall_backtracks']
+                    continue
             current_rms = float(_relative_mse(proposed, current, planner_reference, current_scale).max().sqrt())
             diagnostics['current_reference_rms_max'] = current_rms if math.isfinite(current_rms) else None
             if not current_rms <= current_limit:
@@ -233,6 +307,11 @@ def select_step(theta: torch.Tensor, error: torch.Tensor, jacobian: torch.Tensor
                 diagnostics['old_reference_cost_after'] = ref_after
             if history is not None and history.runs:
                 residual = history.error + history.jacobian @ applied
+                if history.residual_bounds is not None and (residual.abs() > history.residual_bounds).any():
+                    diagnostics['history_yaw_guard_backtracks'] = diagnostics.get('history_yaw_guard_backtracks', 0) + 1
+                    base_diag['history_yaw_guard_backtracks'] = diagnostics['history_yaw_guard_backtracks']
+                    reason = 'history_yaw_guard'
+                    continue
                 history_after = float(.5 * history.weights.dot(residual.square()))
                 diagnostics['history_cost_after'] = history_after
             joint_after = after + ref_after + history_after

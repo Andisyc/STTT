@@ -3,15 +3,21 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
 from unilab.algos.torch.sttt.geometry import wrap_to_pi
 from unilab.algos.torch.sttt.path_following.latent_rollout import CommandRolloutStart, PlannerTrackerRollout, _frozen_model
 from unilab.algos.torch.sttt.world_model.action_supervision import _rolling_history_action_loss
+from unilab.algos.torch.sttt.world_model.losses import _categorical_kl, _masked_mean
 from unilab.algos.torch.sttt.world_model.model import LatentWorldModel
 from unilab.algos.torch.sttt.world_model.motion import motion_prefix, window_motion
 from unilab.algos.torch.sttt.world_model.types import LatentState, RolloutStart
+
+if TYPE_CHECKING:
+    from unilab.algos.torch.sttt.path_following.collection import CommandWindow
+    from unilab.algos.torch.sttt.world_model.command_online import CommandLoRAUpdater
 
 
 def predicted_poses(origin: torch.Tensor, motion: torch.Tensor) -> torch.Tensor:
@@ -59,15 +65,19 @@ def identification_loss(model: LatentWorldModel, initial: LatentState,
                         batch: Mapping[str, torch.Tensor], *, xy_tolerance_m: float,
                         yaw_tolerance_rad: float, generator: torch.Generator | None = None,
                         supervise_step_motion: bool = False,
-                        motion_velocity_tolerance: float = .05,
-                        motion_yaw_rate_tolerance: float = .1) -> dict[str, torch.Tensor]:
+                        motion_velocity_tolerance: float = .05, expose_step_residual: bool = False,
+                        motion_yaw_rate_tolerance: float = .1, detach_motion_latent: bool = False,
+                        expose_prior_logits: bool = False) -> dict[str, torch.Tensor]:
     """Replay actual ENV actions; never train WM against Planner goals or predictions."""
     latent = initial.detach()
     motions, bodies = [], []
-    for action in batch["actions"].unbind(1):
-        motions.append(model.motion(latent, action.detach()))
-        latent, _ = model.prior(latent, action.detach(), generator=generator)
+    prior_logits = [] if expose_prior_logits else None
+    for action in batch["actions"].detach().unbind(1):
+        motions.append(model.motion(latent.detach() if detach_motion_latent else latent, action))
+        latent, logits = model.prior(latent, action, generator=generator)
         bodies.append(model.decode(latent))
+        if prior_logits is not None:
+            prior_logits.append(logits)
     prediction = torch.stack(bodies, 1)
     valid = ~batch["terminal"].bool() & ~batch["is_first"][:, 1:].bool()
     body_error = ((prediction - batch["observations"][:, 1:].detach()) * model.get_buffer("proprio_loss_weight")).square().mean(-1)
@@ -88,6 +98,8 @@ def identification_loss(model: LatentWorldModel, initial: LatentState,
               "body_prediction": prediction, "body_target": batch["observations"][:, 1:].detach(),
               "body_valid": valid, "motion_prediction": displacement, "motion_target": target,
               "motion_valid": mask}
+    if prior_logits is not None:
+        result["prior_logits"] = torch.stack(prior_logits, 1)
     if supervise_step_motion:
         if not all(math.isfinite(x) and x > 0 for x in (motion_velocity_tolerance, motion_yaw_rate_tolerance)):
             raise ValueError("step motion supervision requires positive finite velocity tolerances")
@@ -98,7 +110,41 @@ def identification_loss(model: LatentWorldModel, initial: LatentState,
         count = step_valid.sum()
         step_loss = (difference / step_scale).square().mean(-1).sum() / count.clamp_min(1)
         result.update(loss=result["loss"] + step_loss, step_motion_loss=step_loss, step_motion_count=count)
+        if expose_step_residual:
+            result.update(step_residual=difference / step_scale, step_valid=step_valid)
     return result
+
+
+def paired_first_velocity_residual(
+    model: LatentWorldModel, initial: LatentState, action_a: torch.Tensor, action_b: torch.Tensor,
+    measured_difference: torch.Tensor, velocity_channels: slice, *, generator: torch.Generator,
+) -> torch.Tensor:
+    """Offline matched fork, B minus A, after exactly one recorded ENV action."""
+    with _frozen_model(model.proprio_decoder):
+        z = initial.detach()
+        a, _ = model.prior(z, action_a.detach(), generator=generator.clone_state())
+        b, _ = model.prior(z, action_b.detach(), generator=generator)
+        predicted = model.decode(b)[:, velocity_channels] - model.decode(a)[:, velocity_channels]
+    if predicted.shape != measured_difference.shape or predicted.shape[-1] != 29:
+        raise ValueError("expected 29 joint-velocity differences per matched start")
+    return predicted - measured_difference.detach()
+
+
+def paired_step_motion_loss(a: Mapping[str, torch.Tensor], b: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    """For time-aligned branches, replace the two forward losses with their contrast.
+
+    On ticks without a counterpart, keep ordinary factual supervision. Each axis
+    retains its original 1/3 weight; x is each tick's body-frame forward increment.
+    """
+    ra, rb = a["step_residual"], b["step_residual"]
+    if ra.shape != rb.shape:
+        raise ValueError("paired motion supervision requires aligned ticks")
+    both = a["step_valid"] & b["step_valid"]
+    dx2 = (rb[..., 0] - ra[..., 0]).square()
+    def arm(r, valid):
+        x2 = torch.where(both, dx2, r[..., 0].square())
+        return (x2 + r[..., 1:].square().sum(-1)).sum() / (3 * valid.sum().clamp_min(1))
+    return .5 * (arm(ra, a["step_valid"]) + arm(rb, b["step_valid"]))
 
 
 def rolling_command_action_loss(rollout: PlannerTrackerRollout, start: CommandRolloutStart,
@@ -155,3 +201,70 @@ def action_consistency_loss(rollout: PlannerTrackerRollout, start: RolloutStart,
             _, target = rollout.policy_step(real, source_actions, valid, next_command)
         _, action = rollout.policy_step(imagined, source_actions, valid, next_command)
     return {"action_loss": (action - target).square().mean(), "action_count": count}
+
+
+@torch.no_grad()
+def _measured_posterior_logits(model: LatentWorldModel, initial: LatentState,
+                               window: CommandWindow, batch: Mapping[str, torch.Tensor],
+                               valid: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    observations = batch["observations"]
+    ego = {
+        name: torch.as_tensor(window.sequence[name], device=observations.device,
+                              dtype=None if name == "ego_valid" else observations.dtype)[None]
+        for name in ("ego_motion", "ego_valid", "ego_age_s")
+    }
+    latent = initial.detach()
+    logits = []
+    for t, action in enumerate(batch["actions"].unbind(1)):
+        # The origin is already filtered. Action t leads to body and ego frame t+1.
+        latent, _, posterior = model.posterior(
+            latent, action, observations[:, t + 1], is_first=~valid[:, t], generator=generator,
+            **{name: value[:, t + 1] for name, value in ego.items()},
+        )
+        logits.append(posterior)
+    return torch.stack(logits, 1)
+
+
+def single_track_wm_loss(u: CommandLoRAUpdater, w: CommandWindow, arm: str,
+                         seed: int) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Offline factual H=10 identification with the recorded execution policy already installed.
+
+    Joint lets motion losses train the prior; split/post stop motion gradients at the head's
+    latent input only. Post adds offline overshoot at weight 1.0 and 1.0 free
+    nat per transition (sum across categorical groups, mean across valid ticks).
+    """
+    if arm not in ("joint", "split", "post"):
+        raise ValueError(f"unknown single-track WM arm: {arm!r}")
+    rollout, cfg = u.rollout, u.config
+    batch = u._identification_batch(w)
+    if arm == "post" and batch["actions"].shape[1] != 10:
+        raise ValueError("single-track posterior supervision requires ten executed actions")
+    history, ego = u._history(w)
+    generator = u._generator(seed)
+    start = rollout.encode_command_start(*history, batch["commands"][:, 0], **ego, generator=generator)
+    # Reuse the random draws by tick without altering the open-loop draws across arms.
+    teacher_generator = generator.clone_state() if arm == "post" else None
+    losses = identification_loss(
+        rollout.model, start.latent, batch, xy_tolerance_m=cfg.motion_xy_tolerance_m,
+        yaw_tolerance_rad=cfg.motion_yaw_tolerance_rad, generator=generator,
+        supervise_step_motion=True, detach_motion_latent=arm != "joint",
+        expose_prior_logits=arm == "post",
+    )
+    action = rolling_command_action_loss(rollout, start, batch, losses)["action_loss"]
+    # The configured 10-tick window tolerance is H times the step tolerance;
+    # apply beta after normalizing, without dividing by H a second time.
+    window_weight = 1. if arm == "joint" else .1
+    total = (losses["body_loss"] + losses["step_motion_loss"]
+             + window_weight * losses["motion_loss"] + cfg.action_weight * action)
+    if teacher_generator is not None:
+        valid = losses["body_valid"]  # Same end-frame reset and terminal mask as offline overshoot.
+        teacher = _measured_posterior_logits(rollout.model, start.latent, w, batch, valid, teacher_generator)
+        kl = _categorical_kl(teacher, losses["prior_logits"], rollout.model.config.unimix)
+        overshoot = _masked_mean(kl.clamp_min(1.), valid)
+        total = total + overshoot
+    else:
+        overshoot = total.new_zeros(())
+    return total, {
+        "body_loss": losses["body_loss"], "motion_loss": losses["motion_loss"],
+        "step_motion_loss": losses["step_motion_loss"], "action_loss": action, "overshoot_loss": overshoot,
+    }

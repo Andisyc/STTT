@@ -1,0 +1,13 @@
+defaults:
+  - calibrate_gerono_v18
+  - _self_
+
+source_overrides:
+  - ++path_following.learning.online.wm_ensemble_size=1
+  - ++path_following.learning.online.trajectory_sampling=kernel_dopt
+  - ++path_following.learning.online.old_reference_weight=0.0
+  - ++path_following.learning.online.wm_replay_mode=kernel_dopt
+  - ++path_following.learning.online.wm_replay_draws=2
+  - ++path_following.learning.online.on_target_check_batch_sum=true
+  - ++path_following.learning.online.history_objective_mode=nullspace_rls
+  - ++path_following.learning.online.history_nullspace_weight=1.0

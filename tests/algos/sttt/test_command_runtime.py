@@ -65,6 +65,31 @@ def tiny_cpu_policy():
         torch.set_num_threads(threads)
 
 
+def test_identification_clip_never_updates_planner_and_restores_actor(tmp_path):
+    session, ctl, worker, _ = bind_command_session(tmp_path / "signed")
+    worker._live_actor = torch.zeros(1)
+    worker.layout = SimpleNamespace(copy_to_=lambda actor, value: actor.copy_(value))
+    worker.release.set()
+    rows = []
+    ctl.on_window = rows.append
+    try:
+        with ctl.identification_actor(torch.tensor([.25])):
+            for _ in range(worker.window_steps):
+                session.step_once()
+        assert rows[0].actor_version < 0 and rows[0].theta_exec.item() == .25
+        assert not worker.processed and ctl.admitted_windows == 0
+        with pytest.raises(ArithmeticError):
+            with ctl.identification_actor(torch.tensor([-.25])):
+                raise ArithmeticError()
+        assert worker._live_actor.item() == worker.actor_snapshot()[1].item() == 0
+        for _ in range(worker.window_steps):
+            session.step_once()
+        ctl.flush_learning()
+        assert worker.processed == [(rows[-1].sequence_id, rows[-1].window_id, 0)]
+    finally:
+        session.close()
+
+
 def test_turn_then_translate_and_delayed_label_do_not_change_query_or_actions(tmp_path):
     session, controller, worker, poses = bind_command_session(tmp_path / "cmd", delay=2)
     windows, commands, sources, applied = [], [], [], []

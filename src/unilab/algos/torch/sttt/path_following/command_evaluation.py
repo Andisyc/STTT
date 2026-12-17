@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -332,14 +333,22 @@ def _run_arm(session, arm, cfg, directory, snapshots, expected_origin):
             'complete': True}
 
 
-def _write_calibration_window(stream, window, result, *, settings):
+def _write_calibration_window(stream, window, result, *, settings, windows_per_lap=None, lap_started=None):
     times = window.sequence['timestamps_ns']
     diagnostics = result.diagnostics
     applied = diagnostics['new_version'] == diagnostics['old_version'] + 1 and bool(result.planner_step.any())
     row = {'start_ns': int(times[0]), 'end_ns': int(times[-1]), 'segments': list(window.segments),
            'segment_targets': window.segment_targets.tolist(), 'segment_measured': window.segment_measured.tolist(),
            **diagnostics, 'algorithm': settings.algorithm, 'planner_step_applied': applied}
-    if applied and settings.algorithm == 'anchored':
+    if windows_per_lap is not None:
+        lap, index = divmod(window.window_id, windows_per_lap)
+        row.update(lap=lap + 1, window_in_lap=index, lap_elapsed_s=perf_counter() - lap_started)
+        if 'prior_matching_clip' in diagnostics:
+            prior = diagnostics['prior_matching_clip']
+            row['prior_matching_lap'] = None if prior is None else 1 + prior[1] // windows_per_lap
+            first = diagnostics['batch_window_ids'][0]
+            row['batch_first_lap'], row['batch_first_window_in_lap'] = 1 + first // windows_per_lap, first % windows_per_lap
+    if applied and settings.algorithm == 'anchored' and getattr(settings, 'planner_solver_mode', 'legacy') != 'lexicographic':
         error = np.asarray(diagnostics['segmented_error']).reshape(len(window.segments), 3)
         effect = np.asarray(diagnostics['segmented_Jd']).reshape(error.shape)
         row['segment_linear_loss_before'] = (.5 * error**2 @ settings.axis_weights).tolist()
@@ -358,6 +367,13 @@ def _gerono_configuration(cfg, root):
         files[name] = {'path': str((root / path).resolve(strict=True))}
     node = _configuration(cfg, root, files, cfg.seed)
     node.path_following.deployment_gait_frequency_hz = cfg.deployment_gait_frequency_hz
+    if cfg.get('lex_calibration_path') is not None:
+        calibration_path = root / cfg.lex_calibration_path
+        limits = OmegaConf.load(calibration_path)
+        if set(limits) != {'lex_reference_scales', 'lex_step_limit', 'lex_slot_limit'}:
+            raise ValueError(f'invalid lexicographic reference calibration: {calibration_path}')
+        for name, value in limits.items():
+            OmegaConf.update(node, f'path_following.learning.online.{name}', value, force_add=True)
     return node, files
 
 
@@ -370,8 +386,9 @@ def _gerono_route(session, cfg):
 
 def _advance_gerono(session, cfg, route, steps):
     ctl = session.controller
+    offset = cfg.get('calibration_shift_segments', 0) * route.segment_steps
     for step in range(steps):
-        session.set_external_command(route.command_at_control_step(step)[None, :])
+        session.set_external_command(route.command_at_control_step(step + offset)[None, :])
         session.step_once()
         _load_check(session, cfg.payload_kg)
         if ctl.collector.at_boundary and ctl.backlog:
@@ -379,29 +396,41 @@ def _advance_gerono(session, cfg, route, steps):
 
 
 def calibrate_gerono_lap(cfg, *, root_dir):
-    """Calibrate on exactly one command-table cycle; export only a complete run."""
+    """Keep the same physics and learning state through all laps, then freeze and export."""
     root = Path(root_dir)
     if not cfg.output_checkpoint:
         raise ValueError('set output_checkpoint to a new file')
     output = root / cfg.output_checkpoint
     if output.exists():
         raise FileExistsError(output)
+    laps, shift = cfg.get('calibration_laps', 1), cfg.get('calibration_shift_segments', 0)
+    if type(laps) is not int or laps < 1 or type(shift) is not int or shift < 0:
+        raise ValueError('calibration needs positive lap count and nonnegative integral segment shift')
     node, files = _gerono_configuration(cfg, root)
     output.parent.mkdir(parents=True, exist_ok=True)
     log_path = output.with_suffix('.windows.jsonl')
     print(f'Calibration window log: {log_path}', flush=True)
     with log_path.open('x', encoding='utf-8') as stream, _session(node, files, root, cfg.device, None, cfg.seed) as session:
         ctl = session.controller
-        ctl.on_update = partial(_write_calibration_window, stream, settings=ctl.updater.config)
         route = _gerono_route(session, cfg)
         windows, remainder = divmod(route.total_control_steps, ctl.updater.window_steps)
         if not windows or remainder:
             raise ValueError('Gerono cycle must contain a whole number of calibration windows')
-        print(f'Calibrating one {route.duration_s:g}s lap, gait={session.env.cfg.reward_config.gait_frequency:g} Hz', flush=True)
-        _advance_gerono(session, cfg, route, route.total_control_steps)
+        if shift >= len(route.commands):
+            raise ValueError('calibration segment shift outside the command table')
+        for lap in range(laps):
+            started = perf_counter()
+            ctl.on_update = partial(_write_calibration_window, stream, settings=ctl.updater.config,
+                                    windows_per_lap=windows, lap_started=started)
+            _advance_gerono(session, cfg, route, route.total_control_steps)
+            if laps > 1:
+                if ctl.processed_windows != windows * (lap + 1) or ctl.rejected_windows:
+                    raise RuntimeError(f'incomplete calibration at lap {lap + 1}')
+                ctl.updater.save(output.with_name(f'{output.stem}_lap{lap + 1}{output.suffix}'))
+            print(f'Online lap {lap + 1}/{laps}: {perf_counter() - started:.2f} s', flush=True)
         ctl.freeze_for_evaluation()
-        if ctl.processed_windows != windows or ctl.rejected_windows:
-            raise RuntimeError(f'incomplete calibration: {ctl.processed_windows}/{windows} windows processed')
+        if ctl.processed_windows != windows * laps or ctl.rejected_windows:
+            raise RuntimeError(f'incomplete calibration: {ctl.processed_windows}/{windows * laps} windows processed')
         ctl.updater.save(output)
     return output
 

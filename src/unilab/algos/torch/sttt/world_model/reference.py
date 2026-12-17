@@ -27,6 +27,9 @@ per-joint scaling instead. No TensorDict, TorchRL, Triton or scan dependency.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -132,11 +135,41 @@ def categorical_probs(logits: torch.Tensor, unimix: float) -> torch.Tensor:
     return (1 - unimix) * probs + unimix / logits.shape[-1] if unimix else probs
 
 
+_response_jvp = ContextVar("wm_response_jvp", default=False)
+
+
+@contextmanager
+def planner_response_jvp():
+    """Only the Planner tangent uses straight-through; WM differentiates the scored values."""
+    token = _response_jvp.set(True)
+    try:
+        yield
+    finally:
+        _response_jvp.reset(token)
+
+
+def with_planner_tangent(value: torch.Tensor, surrogate: torch.Tensor) -> torch.Tensor:
+    ad = torch.autograd.forward_ad
+    primal = ad.unpack_dual(value).primal
+    tangent = ad.unpack_dual(surrogate).tangent
+    return primal if tangent is None else ad.make_dual(primal, tangent)
+
+
 def categorical_sample(logits: torch.Tensor, unimix: float, *, generator: torch.Generator | None = None) -> torch.Tensor:
+    response = _response_jvp.get()
+    if response:
+        logits, tangent = torch.autograd.forward_ad.unpack_dual(logits)
     probs = categorical_probs(logits, unimix)
     uniform = torch.rand(probs.shape[:-1], device=probs.device, generator=generator)
     indices = (uniform.unsqueeze(-1) > probs.cumsum(-1)).sum(-1).clamp_max(probs.shape[-1] - 1)
     hard = torch.zeros_like(probs).scatter_(-1, indices.unsqueeze(-1), 1.0)
+    if response:
+        # Fixed hard draw for WM derivatives, softmax JVP for the Planner.
+        if tangent is None:
+            return hard
+        soft = logits.softmax(-1)
+        dp = (1 - unimix) * soft * (tangent - (soft * tangent).sum(-1, keepdim=True))
+        return torch.autograd.forward_ad.make_dual(hard, dp)
     return probs + (hard - probs).detach()
 
 

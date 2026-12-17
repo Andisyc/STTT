@@ -13,7 +13,7 @@ from unilab.algos.torch.distill.fada.frozen_tracker import checkpoint_digest
 
 from .action_supervision import build_policy_start_history
 from .checkpoint import load_world_model
-from .command_wm_ensemble import CommandWMEnsemble
+from .command_wm_ensemble import CommandWMEnsemble, prior_in_band
 from .nominal_data import inspect_nominal_capture
 from .pretraining_data import PretrainingSequenceSampler
 
@@ -36,8 +36,9 @@ def resolve_prior_scale(wm_path, cfg):
     if report['identity'] != _identity(wm_path, cfg):
         raise ValueError('nominal prior report differs from the requested checkpoint or ensemble')
     scale = report['prior_scale']
-    if not (math.isfinite(scale) and scale > 0 and report['in_band'] is True):
-        raise ValueError(f'nominal prior did not meet per-axis tolerance: {path}; inspect tolerance_ratio')
+    # Re-evaluate the measured ratios: older reports used a different acceptance rule.
+    if not (math.isfinite(scale) and scale > 0 and prior_in_band(report['tolerance_ratio'])):
+        raise ValueError(f'nominal prior failed geometric-mean or individual-axis bounds: {path}')
     return scale
 
 

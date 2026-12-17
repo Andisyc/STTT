@@ -68,7 +68,8 @@ class WorldModelLearner:
         self.optimizer.state.clear()
         self.optimizer_started_at = self.updates
 
-    def update(self, batch: PretrainingBatch) -> dict[str, float]:
+    def update(self, batch: PretrainingBatch, *, auxiliary_loss: torch.Tensor | None = None) -> dict[str, float]:
+        """Accumulate an optional whole-batch objective once, before the shared clipping and step."""
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         denominators = _target_counts(batch)
@@ -103,6 +104,12 @@ class WorldModelLearner:
                       **{key: losses[key] for key in statistics}}
             for key, value in values.items():
                 totals[key] = totals.get(key, torch.zeros_like(value)) + value.detach()
+        if auxiliary_loss is not None:
+            if auxiliary_loss.ndim or not bool(torch.isfinite(auxiliary_loss)):
+                raise ValueError("auxiliary world-model loss must be a finite scalar")
+            auxiliary_loss.backward()
+            totals["auxiliary_loss"] = auxiliary_loss.detach()
+            totals["loss"] = totals["loss"] + auxiliary_loss.detach()
         motion_norm = torch.nn.utils.clip_grad_norm_(self.model.motion_head.parameters(), self.motion_clip, error_if_nonfinite=True)
         norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip, error_if_nonfinite=True)
         factor = min(1., (self.updates - self.optimizer_started_at + 1) / max(1, self.warmup_updates))

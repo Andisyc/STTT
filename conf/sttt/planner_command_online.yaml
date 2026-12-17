@@ -2,11 +2,18 @@ online:
   algorithm: anchored
   warmup_windows: 2
   planner_batch_windows: 4  # One Planner solve over four disjoint real windows; WM still fits each window.
+  on_target_check_batch_sum: false
+  history_objective_mode: transport_replay
+  history_nullspace_weight: 1.0
   tracking_tolerances: [0.01, 0.01, 0.02]  # full-window x/y metres, yaw radians
   trajectory_capacity: 32  # Stored real clips; at most two historical clips use WM per Planner solve.
+  trajectory_sampling: uniform_distant
+  d_optimal_epsilon: 0.02
+  d_optimal_tau: 2.0
   velocity_scales: [1.0, 0.4, 0.8]  # G1 nominal command magnitudes: vx (m/s), vy (m/s), yaw rate (rad/s).
   cg_iters: 15  # Only used when fitting against saved references.
   keep_weight: 1.0
+  old_reference_weight: null  # Inherit keep_weight unless explicitly overridden.
   step_ridge: 0.001
   reference_limit: 0.05
   max_backtracks: 8
@@ -17,6 +24,8 @@ online:
   wm_prior_scale: null  # Frozen prior multiplier measured on nominal 0 kg windows, before real-load learning.
   wm_replay_capacity: 64
   wm_replay_draws: 1  # Independent historical draws per member, in addition to the current real window.
+  wm_replay_mode: none
+  wm_replay_kernel_sigma: 0.25
   max_grad_norm: 1.0  # WM optimizer only
   action_weight: 1.0
   motion_xy_tolerance_m: 0.01

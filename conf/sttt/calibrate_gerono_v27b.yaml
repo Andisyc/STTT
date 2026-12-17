@@ -1,0 +1,4 @@
+defaults:
+  - calibrate_gerono_v27a
+  - _self_
+planner_recovery: speed_pitch

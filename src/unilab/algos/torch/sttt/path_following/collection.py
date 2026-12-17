@@ -378,6 +378,10 @@ class CommandWindowCollector:
     def at_boundary(self) -> bool:
         return self._active is None
 
+    @property
+    def awaiting_labels(self) -> bool:
+        return bool(self._pending)
+
     def begin_window(self, start: CommandStart, snapshot: tuple[int, torch.Tensor]) -> None:
         if not self.at_boundary:
             raise RuntimeError("cannot change actor or start history mid-window")

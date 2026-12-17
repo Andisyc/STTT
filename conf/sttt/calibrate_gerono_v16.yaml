@@ -1,0 +1,8 @@
+defaults:
+  - calibrate_gerono
+  - _self_
+
+source_overrides:
+  - ++path_following.learning.online.wm_ensemble_size=1
+  - ++path_following.learning.online.trajectory_sampling=d_optimal
+  - ++path_following.learning.online.old_reference_weight=0.0

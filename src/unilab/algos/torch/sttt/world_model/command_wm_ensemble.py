@@ -42,6 +42,12 @@ def _positive(value: float) -> bool:
     return math.isfinite(value) and value > 0
 
 
+def prior_in_band(ratios: list[float]) -> bool:
+    """Three comparable axes: geometric mean in [0.5, 1], each ratio in [0.25, 2]."""
+    return (len(ratios) == 3 and all(.25 <= r <= 2. for r in ratios)
+            and .5**3 <= math.prod(ratios) <= 1.)
+
+
 class CommandWMEnsemble:
     """Single-worker owner. Samples are immutable tensor/primitive dictionaries safe for weights_only.
 
@@ -134,9 +140,7 @@ class CommandWMEnsemble:
                   yaw_tolerance_rad: float = .02) -> dict:
         """Measure paired nominal 10-tick displacement, not spread of unpaired latent draws.
 
-        RMS across nominal windows of population SD across members, per physical axis. Seek a
-        single scalar minimizing the largest log deviation from the middle of the 0.5–1 band;
-        return the best actually measured candidate, never imply an infeasible axis passed.
+        Measure RMS across windows of member SD, then test the three normalized axes together.
         """
         self.require_complete()
         if self.seen or not all(map(_positive, (xy_tolerance_m, yaw_tolerance_rad))):
@@ -164,16 +168,19 @@ class CommandWMEnsemble:
                         break
                     low, scale = scale, scale * 4.
                     continue
-                logs = ratio.log() + .5 * math.log(2.)
-                score = logs.abs().max().item()
-                in_band = bool(((ratio >= .5) & (ratio <= 1.)).all())
-                if score < best_score:
+                ratios = ratio.tolist()
+                mean = math.exp(sum(math.log(r) for r in ratios) / 3)
+                lower = max(.5 / mean, .25 / min(ratios))
+                upper = min(1. / mean, 2. / max(ratios))
+                score = max(math.log(lower), -math.log(upper), 0.)
+                in_band = prior_in_band(ratios)
+                if in_band or score < best_score:
                     best_score = score
                     best = dict(prior_scale=scale, motion_std=std.tolist(), tolerance_ratio=ratio.tolist(),
                                 in_band=in_band)
                 if in_band:
                     break
-                center = .5 * (logs.min().item() + logs.max().item())
+                center = -.5 * (math.log(lower) + math.log(upper))
                 if abs(center) < 1e-5:
                     break
                 if center > 0:

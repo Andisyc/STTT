@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import math
+import random
 import sys
 import time
 from collections.abc import Mapping
@@ -26,6 +27,7 @@ from unilab.algos.torch.sttt.pose_data import TimedPelvisPose
 from .anchored_online import AnchoredPlanner
 from .checkpoint import LoadedWorldModel, canonical_contract
 from .command_wm_ensemble import CommandWMEnsemble
+from .kernel_coverage_pool import KernelCoveragePool
 from .model import LatentWorldModel, WorldModelConfig
 from .motion import motion_prefix, window_motion
 from .recursive_update import RecursiveUpdate, build_parameter_layout
@@ -88,6 +90,9 @@ def _velocity_transmission(model, belief, measured, alternate, field, rng, tick_
 
 
 _ENSEMBLE_FIELDS = frozenset(('wm_ensemble_size', 'wm_prior_scale', 'wm_replay_capacity', 'wm_replay_draws'))
+_SAMPLING_FIELDS = ('trajectory_sampling', 'd_optimal_epsilon', 'd_optimal_tau', 'old_reference_weight')
+_KERNEL_FIELDS = ('wm_replay_mode', 'wm_replay_kernel_sigma')
+_LEX_FIELDS = ('planner_solver_mode', 'lex_reference_scales', 'lex_step_limit', 'lex_slot_limit')
 
 
 @dataclass(frozen=True)
@@ -118,10 +123,79 @@ class CommandOnlineConfig:
     max_backtracks: int = 8
     wm_ensemble_size: int = 1  # Single-WM v14 uses no random prior or replay.
     wm_prior_scale: float | None = None
+    wm_split_motion: bool = False
     wm_replay_capacity: int = 64
     wm_replay_draws: int = 1
+    wm_replay_mode: str = 'none'
+    wm_replay_kernel_sigma: float = .25
+    trajectory_sampling: str = 'uniform_distant'
+    on_target_check_batch_sum: bool = False
+    history_objective_mode: str = 'transport_replay'
+    history_nullspace_weight: float = 1.
+    d_optimal_epsilon: float = .02
+    d_optimal_tau: float = 2.
+    old_reference_weight: float | None = None
+    wm_prefit_x_tolerance_m: float | None = None
+    history_yaw_guard: bool = False
+    forward_stall_guard: bool = False
+    history_directional_yaw: bool = False
+    planner_solver_mode: str = 'legacy'
+    lex_reference_scales: tuple[float, ...] = ()
+    lex_step_limit: float | None = None
+    lex_slot_limit: float | None = None
+    lex_recovery: str = 'none'
+
+    @property
+    def reference_weight(self):
+        return self.keep_weight if self.old_reference_weight is None else self.old_reference_weight
 
     def __post_init__(self) -> None:
+        if self.lex_recovery not in ('none', 'speed', 'speed_pitch') or (
+                self.lex_recovery != 'none' and self.planner_solver_mode != 'lexicographic'):
+            raise ValueError('recovery requires lexicographic Planner')
+        if self.planner_solver_mode not in ('legacy', 'lexicographic'):
+            raise ValueError('unknown Planner solver mode')
+        if self.planner_solver_mode == 'lexicographic':
+            if (self.algorithm != 'anchored' or self.planner_batch_windows != 4
+                    or self.wm_ensemble_size != 1 or self.wm_replay_mode != 'kernel_dopt'
+                    or tuple(self.axis_weights) != (1., 1., 1.) or self.history_yaw_guard
+                    or self.forward_stall_guard or self.history_directional_yaw):
+                raise ValueError('lexicographic planning requires four windows, three axes and no legacy guards')
+            if (len(self.lex_reference_scales) != 66 or not all(
+                    isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+                    for x in (*self.lex_reference_scales, self.lex_step_limit, self.lex_slot_limit))):
+                raise ValueError('lexicographic planning needs 66 calibrated scales and positive step/slot limits')
+        object.__setattr__(self, 'lex_reference_scales', tuple(self.lex_reference_scales))
+        if self.history_objective_mode not in ('transport_replay', 'short_transport', 'nullspace_rls', 'anchors_only'):
+            raise ValueError('unknown Planner history objective')
+        if self.history_objective_mode == 'short_transport' and (
+                self.algorithm != 'anchored' or self.trajectory_sampling not in ('kernel_dopt', 'mir_planner', 'kernel_farthest')
+                or self.reference_weight != 0 or self.planner_batch_windows != 4):
+            raise ValueError('short transport requires four anchored windows, kernel coverage and no reference anchors')
+        if type(self.history_yaw_guard) is not bool or (self.history_yaw_guard and
+                (self.history_objective_mode != 'short_transport' or self.keep_weight <= 0)):
+            raise ValueError('history yaw guard requires weighted short-transport history')
+        if type(self.forward_stall_guard) is not bool or (self.forward_stall_guard and
+                (not self.history_yaw_guard or self.wm_ensemble_size != 1)):
+            raise ValueError('forward stall guard requires single-model short transport with history yaw guard')
+        if type(self.history_directional_yaw) is not bool or (self.history_directional_yaw and not self.forward_stall_guard):
+            raise ValueError('directional history yaw requires the forward stall guard')
+        if not math.isfinite(self.history_nullspace_weight) or self.history_nullspace_weight <= 0:
+            raise ValueError('history_nullspace_weight must be positive and finite')
+        if self.history_objective_mode == 'nullspace_rls' and (
+                self.algorithm != 'anchored' or self.wm_ensemble_size != 1 or self.reference_weight != 0):
+            raise ValueError('nullspace guard requires one anchored WM and no old-reference objective')
+        if type(self.on_target_check_batch_sum) is not bool:
+            raise ValueError('on_target_check_batch_sum must be boolean')
+        if self.trajectory_sampling == 'mir_planner' and (
+                self.history_objective_mode != 'short_transport' or self.wm_replay_mode != 'kernel_dopt'):
+            raise ValueError('MIR screening requires short transport and single-WM kernel replay')
+        if self.trajectory_sampling not in ('uniform_distant', 'd_optimal', 'kernel_dopt', 'mir_planner', 'kernel_farthest'):
+            raise ValueError('unknown trajectory sampling mode')
+        if not all(math.isfinite(v) and v > 0 for v in (self.d_optimal_epsilon, self.d_optimal_tau)):
+            raise ValueError('D-optimal epsilon and tau must be finite and positive')
+        if self.old_reference_weight is not None and not (math.isfinite(self.old_reference_weight) and self.old_reference_weight >= 0):
+            raise ValueError('old_reference_weight must be finite and nonnegative')
         for name in ('wm_ensemble_size', 'wm_replay_capacity', 'wm_replay_draws'):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"invalid {name}")
@@ -130,11 +204,19 @@ class CommandOnlineConfig:
             raise ValueError("wm_prior_scale must be finite and positive")
         if self.wm_ensemble_size > 1 and self.algorithm != 'anchored':
             raise ValueError("multiple WM members require anchored planning")
+        if self.wm_replay_mode not in ('none', 'kernel_dopt'):
+            raise ValueError('unknown WM replay mode')
+        if self.wm_replay_mode == 'kernel_dopt' and (
+                self.wm_ensemble_size != 1 or self.algorithm != 'anchored' or self.wm_replay_draws != 2
+                or not math.isfinite(self.wm_replay_kernel_sigma) or self.wm_replay_kernel_sigma <= 0):
+            raise ValueError('kernel replay requires one anchored WM, two draws and positive kernel width')
         if self.wm_ensemble_size == 1:
             # These settings are inactive in v14 and are not part of its v7 checkpoint contract.
             object.__setattr__(self, 'wm_prior_scale', None)
-            object.__setattr__(self, 'wm_replay_capacity', CommandOnlineConfig.wm_replay_capacity)
-            object.__setattr__(self, 'wm_replay_draws', CommandOnlineConfig.wm_replay_draws)
+            if self.wm_replay_mode == 'none':
+                object.__setattr__(self, 'wm_replay_capacity', CommandOnlineConfig.wm_replay_capacity)
+                object.__setattr__(self, 'wm_replay_draws', CommandOnlineConfig.wm_replay_draws)
+                object.__setattr__(self, 'wm_replay_kernel_sigma', CommandOnlineConfig.wm_replay_kernel_sigma)
         if type(self.planner_batch_windows) is not int or self.planner_batch_windows < 1:
             raise ValueError("planner_batch_windows must be a positive integer")
         for value in (self.lora_rank, self.tile_size):
@@ -144,9 +226,15 @@ class CommandOnlineConfig:
             raise ValueError("command rollout seed must be a nonnegative int64")
         if not isinstance(self.axis_weights, (tuple, list)) or len(self.axis_weights) != 3:
             raise ValueError("command objective requires three axis weights")
+        if (any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in self.axis_weights)
+                or not any(self.axis_weights) or self.algorithm == 'recursive_v5' and not all(self.axis_weights)):
+            raise ValueError("invalid command objective axis weights")
+        if self.wm_prefit_x_tolerance_m is not None and (self.algorithm != 'anchored'
+                or not math.isfinite(self.wm_prefit_x_tolerance_m) or self.wm_prefit_x_tolerance_m <= 0):
+            raise ValueError("WM prefit gate requires anchored planning and a positive finite tolerance")
         for value in (self.lora_alpha, self.wm_learning_rate, self.max_grad_norm, self.action_weight,
                       self.motion_xy_tolerance_m, self.motion_yaw_tolerance_rad, self.ridge,
-                      self.max_step_norm, *self.axis_weights, self.sigma2):
+                      self.max_step_norm, self.sigma2):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError("command scales, learning rates and objective weights must be finite and positive")
         object.__setattr__(self, "axis_weights", tuple(self.axis_weights))
@@ -177,6 +265,26 @@ class CommandOnlineConfig:
         if not isinstance(values, dict):
             raise ValueError("incomplete command checkpoint config")
         keys = {f.name for f in fields(cls)}
+        if version < 18:
+            keys.discard('lex_recovery')
+        if version < 17:
+            keys.difference_update(_LEX_FIELDS)
+        if version < 16:
+            keys.remove('history_directional_yaw')
+        if version < 15:
+            keys.remove('forward_stall_guard')
+        if version < 14:
+            keys.remove('history_yaw_guard')
+        if version < 13:
+            keys.remove('wm_prefit_x_tolerance_m')
+        if version < 12:
+            keys.difference_update(('history_objective_mode', 'history_nullspace_weight'))
+        if version < 11:
+            keys.remove('on_target_check_batch_sum')
+        if version < 10:
+            keys.difference_update(_KERNEL_FIELDS)
+        if version < 9:
+            keys.difference_update(_SAMPLING_FIELDS)
         if version < 8:
             keys -= _ENSEMBLE_FIELDS
         if version in (1, 2):
@@ -203,10 +311,14 @@ class CommandOnlineConfig:
             if version == 3:
                 settings['planner_batch_windows'] = 1
             return cls.from_mapping(settings)
-        if version not in (7, 8) or set(values) != keys:
+        if version not in range(7, 19) or set(values) != keys:
             raise ValueError("incomplete command checkpoint config")
         if version == 8 and values['wm_ensemble_size'] == 1:
             raise ValueError("v8 requires an ensemble command configuration")
+        if version == 10 and values['wm_replay_mode'] != 'kernel_dopt':
+            raise ValueError('v10 requires kernel WM replay')
+        if version == 17 and values['planner_solver_mode'] != 'lexicographic':
+            raise ValueError('v17 requires lexicographic planning')
         return cls.from_mapping(values)
 
 
@@ -235,7 +347,7 @@ def checkpoint_gait_frequency(payload: Mapping[str, Any]) -> float:
         raise ValueError("unsupported command Planner/WM checkpoint version")
     if version == 1:  # Original runs always used the source clock.
         hz = payload['contract']['source']['source_profile']['gait_frequency']
-    elif version in (2, 3, 4, 5, 6, 7, 8):
+    elif version in range(2, 18):
         hz = payload.get('deployment_gait_frequency_hz')
     else:
         raise ValueError("unsupported command Planner/WM checkpoint version")
@@ -273,6 +385,10 @@ class CommandLoRAUpdater:
         self.live_policy.eval().requires_grad_(False)
         self.wm_ensemble = None
         self.member_rollouts = (rollout,)
+        self.wm_pool = None
+        if config.wm_replay_mode == 'kernel_dopt':
+            self.wm_pool = KernelCoveragePool(config.wm_replay_capacity, config.wm_replay_kernel_sigma)
+            self.wm_replay_rng = random.Random(config.rollout_seed)
         if config.wm_ensemble_size == 1:
             self.wm_targets = inject_wm_lora(self.model, rank=config.lora_rank, alpha=config.lora_alpha)
             self.inference_model = copy.deepcopy(self.model).eval().requires_grad_(False)
@@ -354,12 +470,15 @@ class CommandLoRAUpdater:
         start = rollout.encode_command_start(**history, command=batch['commands'][:, 0], generator=generator)
         losses = identification_loss(rollout.model, start.latent, batch,
             xy_tolerance_m=self.config.motion_xy_tolerance_m, yaw_tolerance_rad=self.config.motion_yaw_tolerance_rad,
-            generator=generator, supervise_step_motion=self.config.algorithm == 'anchored')
+            generator=generator, supervise_step_motion=self.config.algorithm == 'anchored' or self.config.wm_split_motion,
+            detach_motion_latent=self.config.wm_split_motion)
         # Freeze policy weights but differentiate its response to the decoded body history.
         action = (rolling_command_action_loss(rollout, start, batch, losses)
                   if self.config.algorithm == 'anchored'
                   else action_consistency_loss(rollout, start, batch, losses, recorded_clock=True))
-        loss = losses['loss'] + self.config.action_weight * action['action_loss']
+        identification = (losses['body_loss'] + losses['step_motion_loss'] + .1 * losses['motion_loss']
+                          if self.config.wm_split_motion else losses['loss'])
+        loss = identification + self.config.action_weight * action['action_loss']
         return loss, {'wm_loss': float(loss.detach()), 'body_loss': float(losses['body_loss'].detach()),
                       'wm_prefit_real_actions_delta': losses['motion_prediction'][0, 0].detach().tolist(),
                       'step_motion_loss': float(losses.get('step_motion_loss', 0.)),
@@ -369,7 +488,7 @@ class CommandLoRAUpdater:
     def _fit_wm(self, window: CommandWindow, batch: dict[str, torch.Tensor], seed: int) -> dict[str, Any]:
         args, kwargs = self._history(window)
         history = dict(zip(('observation_history', 'action_history', 'history_valid_mask'), args, strict=True), **kwargs)
-        if self.wm_ensemble is not None:
+        if self.wm_ensemble is not None or self.wm_pool is not None:
             # Only measured supervision and its execution policy belong to WM replay; no Planner targets or clips.
             sample = {'history': {k: v.detach().cpu() for k, v in history.items()},
                       'batch': {k: v.detach().cpu() for k, v in batch.items()},
@@ -386,6 +505,37 @@ class CommandLoRAUpdater:
                                      {k: v.to(rollout.device) for k, v in row['batch'].items()}, generator)
 
             # Each backward finishes before the next callback installs its historical execution actor.
+            if self.wm_pool is not None:
+                sample['window_key'] = (window.sequence_id, window.window_id)
+                cmd = batch['commands'][0, :, :3].mean(0)
+                u = cmd / cmd.new_tensor(self.config.velocity_scales)
+                prior = self.wm_pool.sample_mixed(u, self.wm_replay_rng)
+                weights = [1.] if not prior else [.5] + [.5 / len(prior)] * len(prior)
+                mixed = 0.
+                try:
+                    for i, (row, weight) in enumerate(zip([sample, *prior], weights, strict=True)):
+                        rng = self._generator(seed if i == 0 else self.wm_replay_rng.getrandbits(63))
+                        loss, stats = identify(0, row, rng)
+                        if not bool(loss.isfinite()):
+                            raise ValueError('nonfinite kernel WM identification loss')
+                        (weight * loss).backward()
+                        mixed += weight * stats['wm_loss']
+                        if i == 0:
+                            result = stats
+                    if any(p.grad is None for p in self._wm.values()):
+                        raise RuntimeError('missing gradient for a command WM adapter')
+                    norm = torch.nn.utils.clip_grad_norm_(self._wm.values(), self.config.max_grad_norm,
+                                                          error_if_nonfinite=True)
+                    self.model_optimizer.step()
+                    self.wm_updates += 1
+                finally:
+                    self.model_optimizer.zero_grad(set_to_none=True)
+                    if installed_version != window.actor_version:
+                        self.layout.copy_to_(self._actor, window.theta_exec)
+                self.wm_pool.consider(u, sample)
+                return {**result, 'wm_grad_norm': float(norm), 'wm_mixed_loss': mixed,
+                        'wm_replay_keys': [r['window_key'] for r in prior], 'wm_replay_weights': weights,
+                        'wm_pool_size': len(self.wm_pool)}
             rows = self.wm_ensemble.fit(sample, identify)
             self.wm_updates = self.wm_ensemble.seen
             if installed_version != window.actor_version:
@@ -647,6 +797,40 @@ class CommandLoRAUpdater:
         return {'wm_executed_actions_before': endpoints[0].tolist(), 'wm_executed_actions_after': endpoints[1].tolist(),
                 'wm_executed_actions_change': change.tolist(), 'executed_action_delta_rms': (new-old).square().mean().sqrt().item()}
 
+    def _identification_batch(self, window):
+        batch = {name: torch.as_tensor(window.sequence[name], device=self.rollout.device,
+                                       dtype=self.rollout.dtype)[None]
+                 for name in ('observations', 'actions', 'source_actions', 'commands', 'window_delta')}
+        batch.update({name: torch.as_tensor(window.sequence[name], device=self.rollout.device)[None]
+                      for name in ('terminal', 'is_first', 'window_valid', 'window_start', 'window_end')})
+        if self.config.algorithm == 'anchored':
+            for name in ('path_delta', 'motion_valid'):
+                batch[name] = torch.as_tensor(window.sequence[name], device=self.rollout.device)[None]
+        return batch
+
+    @torch.enable_grad()
+    def fit_factual_window(self, window: CommandWindow, *, seed: int):
+        """Fit the actual state/action/motion labels without admitting a Planner sample."""
+        if self._frozen or torch.is_inference_mode_enabled():
+            raise RuntimeError("factual identification requires a trainable learner")
+        self._require_pair()
+        key = (window.sequence_id, window.window_id)
+        if self._last_window is not None and key <= self._last_window:
+            raise ValueError("factual windows must arrive once in collection order")
+        batch = self._identification_batch(window)
+        if (batch['actions'].shape[1] != self.window_steps or bool(batch['terminal'].any())
+                or not bool(batch['window_valid'].all()) or not torch.equal(
+                    batch['window_delta'][0, 0], torch.as_tensor(window.measured_delta, device=self.rollout.device))):
+            raise ValueError("factual identification requires a complete measured window")
+        self.layout.copy_to_(self._actor, window.theta_exec)
+        try:
+            result = self._fit_wm(window, batch, seed)
+            self._completed_wm_updates = self.wm_updates
+            self._last_window = key
+            return result
+        finally:
+            self.layout.copy_to_(self._actor, self.solver.theta)
+
     @torch.enable_grad()
     def update_window(self, window: CommandWindow) -> CommandUpdateResult:
         if self._frozen:
@@ -668,14 +852,7 @@ class CommandLoRAUpdater:
             torch.cuda.reset_peak_memory_stats(self.rollout.device)
         # The collector already validated its one physical sequence. Borrow only
         # the columns consumed by identification; no replay assembly or padded batch.
-        batch = {name: torch.as_tensor(window.sequence[name], device=self.rollout.device,
-                                       dtype=self.rollout.dtype)[None]
-                 for name in ('observations', 'actions', 'source_actions', 'commands', 'window_delta')}
-        batch.update({name: torch.as_tensor(window.sequence[name], device=self.rollout.device)[None]
-                      for name in ('terminal', 'is_first', 'window_valid', 'window_start', 'window_end')})
-        if self.config.algorithm == 'anchored':
-            for name in ('path_delta', 'motion_valid'):
-                batch[name] = torch.as_tensor(window.sequence[name], device=self.rollout.device)[None]
+        batch = self._identification_batch(window)
         if (batch['actions'].shape[1] != self.window_steps or batch['window_start'].shape != (1, 1)
                 or int(batch['window_start'][0, 0]) != 0 or int(batch['window_end'][0, 0]) != self.window_steps
                 or not bool(batch['window_valid'].all()) or bool(batch['terminal'].any())):
@@ -699,7 +876,8 @@ class CommandLoRAUpdater:
             values = self._fit_wm(window, batch, seed)
             wm_done_s = self._clock()
             if self.config.algorithm == 'anchored':
-                diagnostics, step = self.solver.process(window, seed, self._ordered_actor, self.wm_updates)
+                diagnostics, step = self.solver.process(window, seed, self._ordered_actor, self.wm_updates,
+                                                        prefit_x=values['wm_prefit_real_actions_delta'][0])
                 self._last_window = key
                 self._completed_wm_updates = self.wm_updates
                 elapsed = self._clock() - start_s
@@ -775,7 +953,7 @@ class CommandLoRAUpdater:
             self.solver._pending.clear()
 
     @staticmethod
-    def _pack_pending(window, seed, error):
+    def _pack_pending(window, seed, error, prefit_error):
         # Tensor/primitive-only payload for weights_only=True. Never pickle collector or pose objects.
         def pose_state(pose):
             matrix = pose.navigation_from_pelvis
@@ -783,6 +961,7 @@ class CommandLoRAUpdater:
 
         arrays = ('command_delta', 'measured_delta', 'segment_measured', 'segment_targets')
         return {'seed': seed, 'error': error.detach().cpu(),
+                **({'prefit_error': prefit_error} if prefit_error is not None else {}),
                 'window': {**vars(window), **{k: torch.as_tensor(getattr(window, k)) for k in arrays},
                            'start': {k: None if v is None else v.detach().cpu() for k, v in vars(window.start).items()},
                            'sequence': {k: torch.as_tensor(v) for k, v in window.sequence.items()},
@@ -819,7 +998,7 @@ class CommandLoRAUpdater:
                         or window.start_pose.timestamp_ns != prior.end_pose.timestamp_ns
                         or window.start_pose.tracking_epoch != prior.end_pose.tracking_epoch):
                     raise ValueError("discontinuous pending command group")
-            pending.append((window, seed, error))
+            pending.append((window, seed, error, entry['prefit_error'] if self.config.wm_prefit_x_tolerance_m is not None else None))
         if pending and (pending[-1][0].sequence_id, pending[-1][0].window_id) != last:
             raise ValueError("pending command group differs from the last completed real window")
         self.solver._pending = pending
@@ -837,13 +1016,56 @@ class CommandLoRAUpdater:
             'model_config': self.model.model_config, 'config': asdict(self.config),
             'wm_targets': list(self.wm_targets), 'planner_targets': list(self.planner_targets),
             'wm_updates': self.wm_updates, 'solver': self.solver.state_dict()}
-        if self.wm_ensemble is None:
-            payload.update(schema_version=7, wm_state=self.model.state_dict(), wm_optimizer=self.model_optimizer.state_dict())
-            for key in _ENSEMBLE_FIELDS:
+        extended = any(getattr(self.config, key) != getattr(CommandOnlineConfig, key) for key in _SAMPLING_FIELDS)
+        if not self.config.history_directional_yaw:
+            del payload['config']['history_directional_yaw']
+        if not self.config.forward_stall_guard:
+            del payload['config']['forward_stall_guard']
+        if not self.config.history_yaw_guard:
+            del payload['config']['history_yaw_guard']
+        prefit_schema = self.config.history_yaw_guard or self.config.wm_prefit_x_tolerance_m is not None
+        if not prefit_schema:
+            del payload['config']['wm_prefit_x_tolerance_m']
+        guard_schema = prefit_schema or self.config.history_objective_mode != 'transport_replay' or self.config.history_nullspace_weight != 1.
+        if not guard_schema:
+            for key in ('history_objective_mode', 'history_nullspace_weight'):
                 del payload['config'][key]
+        batch_schema = guard_schema or self.config.on_target_check_batch_sum or self.config.trajectory_sampling == 'kernel_dopt'
+        if not batch_schema:
+            del payload['config']['on_target_check_batch_sum']
+        if self.wm_pool is not None or batch_schema:
+            extended = True
         else:
-            payload.update(schema_version=8, wm_state=self._base_model.state_dict(), ensemble=self.wm_ensemble.state_dict(),
+            for key in _KERNEL_FIELDS:
+                del payload['config'][key]
+        if not extended:
+            for key in _SAMPLING_FIELDS:
+                del payload['config'][key]
+        if self.wm_ensemble is None:
+            payload.update(schema_version=9 if extended else 7, wm_state=self.model.state_dict(), wm_optimizer=self.model_optimizer.state_dict())
+            if not extended:
+                for key in _ENSEMBLE_FIELDS:
+                    del payload['config'][key]
+            if self.wm_pool is not None:
+                payload.update(schema_version=10, wm_pool=self.wm_pool.state_dict(),
+                               wm_replay_rng=self.wm_replay_rng.getstate(),
+                               pending=[self._pack_pending(*item) for item in self.solver._pending],
+                               last_window=self._last_window)
+        else:
+            payload.update(schema_version=9 if extended else 8, wm_state=self._base_model.state_dict(), ensemble=self.wm_ensemble.state_dict(),
                            pending=[self._pack_pending(*item) for item in self.solver._pending], last_window=self._last_window)
+        if batch_schema:
+            payload['schema_version'] = 15 if self.config.forward_stall_guard else 14 if self.config.history_yaw_guard else 13 if prefit_schema else 12 if guard_schema else 11
+        if self.config.history_directional_yaw:
+            payload['schema_version'] = 16
+        if self.config.planner_solver_mode == 'lexicographic':
+            payload.update(schema_version=18 if self.config.lex_recovery != 'none' else 17,
+                           config=asdict(self.config))
+        else:
+            for key in _LEX_FIELDS:
+                del payload['config'][key]
+        if payload['schema_version'] < 18:
+            del payload['config']['lex_recovery']
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -868,7 +1090,10 @@ class CommandLoRAUpdater:
         hz = checkpoint_gait_frequency(payload)
         if payload['schema_version'] >= 2:
             keys.add('deployment_gait_frequency_hz')
-        if payload['schema_version'] == 8:
+        config = CommandOnlineConfig.from_checkpoint(payload, frozen=frozen)
+        if config.wm_replay_mode == 'kernel_dopt':
+            keys.update(('wm_pool', 'wm_replay_rng', 'pending', 'last_window'))
+        if config.wm_ensemble_size > 1:
             keys.remove('wm_optimizer')
             keys.update(('ensemble', 'pending', 'last_window'))
         if set(payload) != keys:
@@ -881,7 +1106,6 @@ class CommandLoRAUpdater:
         if type(updates) is not int or updates < 0:
             raise ValueError("invalid command WM update count")
         state = payload['wm_state']
-        config = CommandOnlineConfig.from_checkpoint(payload, frozen=frozen)
         if (not isinstance(payload['model_config'], dict)
                 or set(payload['model_config']) != {f.name for f in fields(WorldModelConfig)}):
             raise ValueError("incomplete command checkpoint model_config")
@@ -922,6 +1146,12 @@ class CommandLoRAUpdater:
             updater._restore_pending(payload['pending'], payload['last_window'])
         elif not updater._legacy_playback:
             updater._load_optimizer(payload['wm_optimizer'], updates)
+        if updater.wm_pool is not None:
+            updater.wm_pool.load_state_dict(payload['wm_pool'])
+            if len(updater.wm_pool) != min(updates, config.wm_replay_capacity):
+                raise ValueError('WM replay coverage differs from completed window count')
+            updater.wm_replay_rng.setstate(payload['wm_replay_rng'])
+            updater._restore_pending(payload['pending'], payload['last_window'])
         updater._completed_wm_updates = updater.wm_updates = updates
         updater.layout.copy_to_(updater._actor, updater.solver.theta)
         updater._snapshot = (-1, updater.solver.theta)  # even v0 must restore its actual A matrices

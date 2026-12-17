@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,7 @@ class CommandTrackingController:
         self.peak_backlog = 0
         self.frozen = self._closed = self._failed = self._terminal = False
         self._before = self._record = self._version = None
+        self._identification_actor = None
         self._steps = 0
         self.last_update = self.last_pose_update = None
         # Optional synchronous evaluation consumers; none is installed during normal deployment.
@@ -141,6 +143,24 @@ class CommandTrackingController:
             raise RuntimeError("flush_learning requires a healthy controller at an execution window boundary")
         self._drain_learning()
 
+    @contextmanager
+    def identification_actor(self, theta: torch.Tensor):
+        """Execute one temporary actor for WM identification, never for Planner admission."""
+        self.flush_learning()
+        if self.frozen or self._identification_actor is not None or self.collector.awaiting_labels:
+            raise RuntimeError("identification requires a fresh, idle collection boundary")
+        _, published = self.updater.actor_snapshot()
+        trial = theta.detach().clone()
+        self.updater.layout.copy_to_(self.updater._live_actor, trial)
+        self._identification_actor = (-1, trial)
+        try:
+            yield
+            if not self.collector.at_boundary or self.collector.awaiting_labels:
+                raise RuntimeError("incomplete identification clip")
+        finally:
+            self.updater.layout.copy_to_(self.updater._live_actor, published)
+            self._identification_actor = None
+
     def freeze_for_evaluation(self) -> None:
         """Stop admission, discard incomplete calibration evidence, then publish every admitted update."""
         if self._closed or self._failed or self._before is not None:
@@ -158,7 +178,7 @@ class CommandTrackingController:
     def _admit(self, window: CommandWindow) -> None:
         self.completed_windows += 1
         admitted = False
-        if not self.frozen:
+        if not self.frozen and window.actor_version >= 0:
             if self.backlog == self.config.max_pending_windows:
                 self.rejected_windows += 1
             else:
@@ -194,7 +214,7 @@ class CommandTrackingController:
     def _observe_query(self, query: FADAFutureQuery) -> torch.Tensor:
         if self._before is None or self._record is not None:
             raise RuntimeError("exactly one Planner query must belong to each physical tick")
-        snapshot = self.updater.actor_snapshot()  # immutable, shared by all windows at this version
+        snapshot = self._identification_actor or self.updater.actor_snapshot()
         self._version = snapshot[0]
         ego, valid, age = self._current_ego  # Only complete_step delivers raw receive envelopes.
         self._causal_rows.append((ego, valid, age))
