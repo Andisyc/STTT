@@ -297,15 +297,15 @@ class PlannerTrackerRollout:
         return self.model.encode_history(observations, env_actions, valid, ego_motion=ego_motion,
                                          ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
 
-    @torch.no_grad()
     def encode_command_start(
         self, observation_history: torch.Tensor, action_history: torch.Tensor,
         history_valid_mask: torch.Tensor, command: torch.Tensor, *,
         ego_motion: torch.Tensor, ego_valid: torch.Tensor, ego_age_s: torch.Tensor,
-        generator: torch.Generator,
+        generator: torch.Generator, _train_wm: bool = False,
     ) -> CommandRolloutStart:
-        """Borrow the owned window histories; re-infer the posterior with this WM snapshot."""
-        with _frozen_model(self.model):
+        """Borrow the histories and retain the posterior graph only for WM fitting."""
+        mode = _eval_model(self.model) if _train_wm else _frozen_model(self.model)
+        with mode, (nullcontext() if _train_wm else torch.no_grad()):
             return self._encode_command_start(
                 observation_history, action_history, history_valid_mask, command,
                 ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
@@ -419,11 +419,14 @@ class PlannerTrackerRollout:
         prior_generator: torch.Generator | None = None,
         _train_wm: bool = False,
         capture_decoded: bool = False,
+        start: CommandRolloutStart | None = None,
     ) -> PlannerRolloutResult:
         """Replan on each full command, not path feedback or replayed joint actions.
 
         Supply a fresh, identically seeded device generator for paired predictions. All
         categorical draws, including the initial posterior, come from that stream.
+        With a prepared ``start`` from these histories, the generator must already
+        be positioned at the first prior draw. The start is never mutated.
         Legacy command_fixed clocks may restart on stop/start: supply the two
         phase channels per decision, never future proprioception. Official clocks are
         already included in the 7D commands.
@@ -450,10 +453,11 @@ class PlannerTrackerRollout:
         source_actions, actions, motions = [], [], []
         decoded_observations = [] if capture_decoded else None
         with model_mode, _frozen_model(policy):
-            with nullcontext() if _train_wm else torch.no_grad():
-                start = self._encode_command_start(
-                    observation_history, action_history, history_valid_mask, commands[:, 0],
-                    ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
+            if start is None:
+                with nullcontext() if _train_wm else torch.no_grad():
+                    start = self._encode_command_start(
+                        observation_history, action_history, history_valid_mask, commands[:, 0],
+                        ego_motion=ego_motion, ego_valid=ego_valid, ego_age_s=ego_age_s, generator=generator)
             obs, history_actions, valid = start.observation_history, start.action_history, start.history_valid_mask
             latent = start.latent
             if prior_generator is not None:

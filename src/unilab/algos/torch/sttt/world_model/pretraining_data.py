@@ -37,6 +37,7 @@ class PretrainingBatch:
     origins: tuple[tuple[str, int], ...]
     policy_source_action_history: torch.Tensor | None = None  # includes the origin's preceding action
     teacher_env_actions: torch.Tensor | None = None  # observed decisions at origin+1 onward
+    teacher_valid: torch.Tensor | None = None  # [B] decisions made by the frozen teacher, not another policy
 
 
 @dataclass(frozen=True)

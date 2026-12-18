@@ -52,7 +52,10 @@ def action_decision_mask(batch: PretrainingBatch) -> torch.Tensor:
     """After t's transition, t+1 must have a measured decision in this episode."""
     reached = (batch.transition_mask[:, :-1] & batch.observation_mask[:, 1:-1]
                & ~batch.sequence["terminal"][:, :-1] & ~batch.sequence["is_first"][:, 1:-1])
-    return ((~reached).long().cumsum(1) == 0) & batch.transition_mask[:, 1:] & batch.observation_mask[:, :1]
+    mask = ((~reached).long().cumsum(1) == 0) & batch.transition_mask[:, 1:] & batch.observation_mask[:, :1]
+    if batch.teacher_valid is not None:
+        mask &= batch.teacher_valid[:, None]
+    return mask
 
 
 def rolling_action_consistency_loss(rollout: PlannerTrackerRollout, batch: PretrainingBatch,

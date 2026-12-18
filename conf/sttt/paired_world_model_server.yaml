@@ -2,9 +2,17 @@ defaults:
   - paired_world_model
   - _self_
 
-# Match the CPU pilot except for the training device and duration. Keep the original splits.
+# 3,600 training pairs, 360 selection pairs and 360 independent test pairs.
 device: cuda:0
+policy_checkpoint: model/mixup_0kg/student_iter_0031.pt
 training:
-  max_updates: 2000
+  max_updates: 2500
+  batch_size: 64
+  microbatch_size: 32
 paired:
-  capture_dir: outputs/paired_wm_20261218_035008_252236/forks
+  train_tracks: 200
+  validation_tracks: 20
+  holdout_tracks: 20
+  workers: 10
+  nominal_capture_root: outputs/latent_joint_20261124_151713/capture
+  tf32: true
